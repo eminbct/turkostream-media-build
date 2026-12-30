@@ -31,6 +31,8 @@ jobs:
           cd rife_cpp
           sed -i '/^Handle open_library() {$/,/^}$/c\Handle open_library() { return nullptr; }' src/engine/loaded.cpp
           sed -i -E 's/LoadLibraryW\((L"[^"]+\.dll")\)/LoadLibraryExW(\1, nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32)/g' src/engine/vulkan/{vulkan,direct3d}.cpp
+          # Disable even the optional bridge to an already loaded CUDA driver.
+          sed -i 's/GetModuleHandleW(L"nvcuda.dll")/nullptr/' src/engine/vulkan/cuda_memory.cpp
           ! grep -F 'LoadLibraryW(' src/engine/{loaded,vulkan/vulkan,vulkan/direct3d}.cpp
           git diff > ../windows-loader.diff
       - name: Build standalone C API

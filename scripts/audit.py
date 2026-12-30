@@ -36,6 +36,8 @@ if dll.name == "rife.dll":
               "bcrypt.dll", "ntdll.dll", "ws2_32.dll", "gdi32.dll", "shlwapi.dll"}
     require(all(i in system or i.startswith("api-ms-win-") for i in imports), "system imports only")
     require("vulkan-1.dll".encode("utf-16le") in data, "dynamic Vulkan loader")
+    for driver in ("rife-cuda.dll", "nvcuda.dll"):
+        require(driver.encode("utf-16le") not in data, "no runtime lookup of " + driver)
     for symbol in api + (interop_api if sys.argv[2] == "true" else []):
         require(symbol in exports, symbol)
 else:
