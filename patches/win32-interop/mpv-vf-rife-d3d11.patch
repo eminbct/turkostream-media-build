@@ -487,7 +487,7 @@ index b179ba6..d781c7c 100644
      if (v->given_width) {
          given.width = v->given_width;
 diff --git a/video/filter/vf_rife.c b/video/filter/vf_rife.c
-index 57bbf7f..1a4c960 100644
+index 57bbf7f..d5b7d63 100644
 --- a/video/filter/vf_rife.c
 +++ b/video/filter/vf_rife.c
 @@ -81,6 +81,7 @@ struct opts {
@@ -687,18 +687,21 @@ index 57bbf7f..1a4c960 100644
  #undef LOAD
      p->lib = l;
      return true;
-@@ -1449,6 +1504,10 @@ static struct mp_filter *vf_rife_create(struct mp_filter *parent, void *options)
-         .f = f,
-         .lib = &p->lib,
+@@ -1451,6 +1506,13 @@ static struct mp_filter *vf_rife_create(struct mp_filter *parent, void *options)
      };
+     p->max_in = p->frames.fns->of_decoder ? 1 : MAX_IN;
+     p->max_out = p->frames.fns->of_decoder ? 5 : MAX_OUT;
 +#ifdef _WIN32
 +    atomic_init(&p->frames.fallback, false);
 +    p->frames.share_memory = p->opts->share_memory && !p->opts->max_width && !p->opts->max_height;
++    // Leave room in the 16-texture pool for in-flight frames and the VO.
++    if (p->frames.share_memory)
++        p->max_out = 5;
 +#endif
-     p->max_in = p->frames.fns->of_decoder ? 1 : MAX_IN;
-     p->max_out = p->frames.fns->of_decoder ? 5 : MAX_OUT;
      p->frames.priv = talloc_zero_size(p, p->frames.fns->priv_size);
-@@ -1507,6 +1566,9 @@ static const m_option_t vf_opts_fields[] = {
+     p->in_pin = p->frames.fns->init(&p->frames);
+     if (!p->in_pin) { // the video must not go away with the new frames
+@@ -1507,6 +1569,9 @@ static const m_option_t vf_opts_fields[] = {
      {"network-lines", OPT_INT(network_lines), M_RANGE(0, 16384)},
      {"max-width", OPT_INT(max_width), M_RANGE(0, 16384)},
      {"max-height", OPT_INT(max_height), M_RANGE(0, 16384)},
@@ -708,7 +711,7 @@ index 57bbf7f..1a4c960 100644
      {"gpu-mhz", OPT_INT(gpu_mhz), M_RANGE(0, 10000)},
      {"share", OPT_DOUBLE(share), M_RANGE(0.01, 1)},
      {0}
-@@ -1519,6 +1581,7 @@ const struct mp_user_filter_entry vf_rife = {
+@@ -1519,6 +1584,7 @@ const struct mp_user_filter_entry vf_rife = {
          .priv_size = sizeof(OPT_BASE_STRUCT),
          .priv_defaults = &(const OPT_BASE_STRUCT) {
              .library = LIBRARY,
