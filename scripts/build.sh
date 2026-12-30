@@ -58,11 +58,13 @@ if [[ "$PATCHED" == true ]]; then
     cp "$root/rife_cpp/include/rife.h" "$src/mpv/video/filter/"
 fi
 if [[ ! -f "$prefix/.ready" ]]; then
-    ninja -C "$build" -j2 -k0 ffmpeg
+    if [[ ! -f "$build/packages/ffmpeg-prefix/src/ffmpeg-stamp/ffmpeg-done" ]]; then
+        ninja -C "$build" -j2 -k0 ffmpeg
+    fi
     test "$(git -C "$src/ffmpeg" rev-parse HEAD)" = "$(python -c "import json; print(json.load(open('$root/sources.lock.json'))['sources']['ffmpeg']['commit'])")"
 fi
 # Save the library SDK independently of the final DLL link and audit.
-ninja -C "$build" -j2 packages/mpv-prefix/src/mpv-stamp/mpv-configure
+ninja -C "$build" -j2 -k0 packages/mpv-prefix/src/mpv-stamp/mpv-configure
 touch "$prefix/.ready"
 ninja -C "$build" -j2 mpv
 cd "$root"

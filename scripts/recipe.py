@@ -8,6 +8,15 @@ packages = Path("shinchiro_mpv_winbuild_cmake/packages")
 pins = {k: sources[k]["commit"] for k in ("mpv", "ffmpeg")}
 pins["libplacebo"] = "8c3c0579afd1fdc42dddc7fc403de715e0b8da68"
 
+# Pin the upstream GitHub mirror. The Codeberg endpoint returned HTTP 504.
+mujs = packages / "mujs.cmake"
+mujs.write_text(mujs.read_text().replace(
+    "https://codeberg.org/ccxvii/mujs.git",
+    "https://github.com/ArtifexSoftware/mujs.git\n    GIT_TAG a968144dcf3516635e3cb02d1849ccb4401d3668"))
+# The filesystem patch needs FILE_ID_INFO from the Windows 8+ headers.
+lua = packages / "luajit.cmake"
+lua.write_text(lua.read_text().replace("-DUNICODE", "-DUNICODE -D_WIN32_WINNT=0x0A00 -DWINVER=0x0A00"))
+
 # libdvdnav already contains the bitfield ABI fix from the winbuild patch.
 dvd = packages / "libdvdnav.cmake"
 dvd.write_text(dvd.read_text().replace(
