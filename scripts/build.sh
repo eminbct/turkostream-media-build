@@ -11,6 +11,19 @@ src=$win/src_packages
 git config --global user.name 'github-actions[bot]'
 git config --global user.email '41898282+github-actions[bot]@users.noreply.github.com'
 git config --global --add safe.directory '*'
+# Retry unfinished Git builds from a clean checkout. A cached source can
+# already contain git-am commits even when the install never completed.
+if [[ -d "$build/packages" && ! -f "$prefix/.ready" ]]; then
+    for dir in "$build"/packages/*-prefix; do
+        name=$(basename "$dir" -prefix)
+        if [[ -d "$src/$name/.git" && ! -f "$dir/src/$name-stamp/$name-done" ]]; then
+            case "$name" in
+                mpv|ffmpeg|libplacebo) continue ;;
+            esac
+            rm -rf -- "$dir" "$src/$name"
+        fi
+    done
+fi
 git -C "$win" apply "$zh"/patch/*.patch
 python scripts/recipe.py
 

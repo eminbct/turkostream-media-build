@@ -68,7 +68,7 @@ jobs:
         if: failure()
         run: |
           test -d shinchiro_mpv_winbuild_cmake/build64 || exit 0
-          find shinchiro_mpv_winbuild_cmake/build64 -name '*.log' -size +0 -print0 | xargs -0 -r grep -iE 'fatal|error:|FAILED:|undefined symbol' | tail -35 || true
+          find shinchiro_mpv_winbuild_cmake/build64 -path '*-stamp/*.log' -size +0 -print0 | xargs -0 -r grep -iE 'fatal|error:|FAILED:|undefined symbol' | tail -35 || true
           find shinchiro_mpv_winbuild_cmake/build64 -name '*.log' -size +0 -printf '%T@ %p\n' | sort -nr | sed -n '1,10p' | cut -d' ' -f2- | xargs -r tail -n 18
       - uses: actions/upload-artifact@v7
         with:
