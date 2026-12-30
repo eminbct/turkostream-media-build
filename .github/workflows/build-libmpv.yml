@@ -46,7 +46,6 @@ jobs:
         with:
           path: shinchiro_mpv_winbuild_cmake/clang_root
           key: sdk-v1-${{ hashFiles('sources.lock.json', 'scripts/recipe.py', 'scripts/build.sh') }}
-          restore-keys: sdk-v1-fcb9b44dbe5f3d65993d76b999254810b2a468592b64d1b03bebce6731d3a9e6
       - uses: actions/cache/restore@v6
         if: steps.sdk.outputs.cache-matched-key == ''
         with:
@@ -95,7 +94,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: actions/download-artifact@v5
+      - uses: actions/download-artifact@v8
         with:
           name: libmpv-windows-x64-rife-d3d11
           path: dist

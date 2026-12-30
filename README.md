@@ -75,7 +75,9 @@ Seviyeyi uygulama seçer. `vf-metadata/kmotion` altında `state`, hata varsa `er
 `made`, `left-out`, `frame-p95-ms`, `level` ve `duplicates` okunabilir.
 Isınmadan sonra durma denetimi `made + duplicates` ilerlemesini izlemelidir.
 
-CI'daki C testi gerçek filtre kodunu sahte kare kuyruğuyla sınar. Donanımda
+CI'daki C testi gerçek filtre kodunu sahte kare kuyruğuyla sınar. D3D11
+sürümünde Windows işi paketlenen DLL ile Rust'ın gönderdiği seçenekleri
+`mpv_set_option_string` üzerinden oynatma başlatmadan kontrol eder. Donanımda
 HDR, A/V senkronu, kare düşüşü, 50 seek ve 20 aç/kapa denemesi ayrıca gerekir.
 
 D3D11 sürümünde `library` yalnız uygulama dizinindeki `media/rife/rife.dll`
