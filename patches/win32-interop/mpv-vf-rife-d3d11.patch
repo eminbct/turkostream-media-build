@@ -1,0 +1,661 @@
+diff --git a/meson.build b/meson.build
+index 0cd20d1..c6142fa 100644
+--- a/meson.build
++++ b/meson.build
+@@ -1439,6 +1439,9 @@ if features['rife']
+     # header only, the library is loaded by the filter
+     sources += files('video/filter/vf_rife.c')
+     sources += files('video/filter/rife_frames_memory.c')
++    if win32
++        sources += files('video/filter/rife_frames_d3d11.c')
++    endif
+ endif
+
+ d3d_hwaccel = get_option('d3d-hwaccel').require(
+diff --git a/video/filter/rife_frames.h b/video/filter/rife_frames.h
+index 2abc9c2..4859478 100644
+--- a/video/filter/rife_frames.h
++++ b/video/filter/rife_frames.h
+@@ -18,6 +18,7 @@
+ #pragma once
+
+ #include <stdbool.h>
++#include <stdatomic.h>
+
+ #include "rife.h" // of rife.cpp, Apache-2.0
+
+@@ -44,6 +45,12 @@ struct rife_lib {
+     rife_status (*set_gap)(rife *, float);
+     const char *(*error)(void);
+     rife_status (*error_code)(void);
++#ifdef _WIN32
++    int (*gpu_of_adapter)(const void *);
++    int (*device_luid)(const rife *, uint8_t [8]);
++    rife_memory *(*import_nt)(rife *, const rife_memory_info *, int, const uint8_t [8]);
++    void (*free_memory)(rife *, rife_memory *);
++#endif
+     int (*best_gpu)(void);
+     const rife_gpu *(*describe_gpu)(int);
+ };
+@@ -55,6 +62,12 @@ struct rife_frames {
+     struct mp_filter *f;
+     const struct rife_lib *lib;
+     void *priv;
++#ifdef _WIN32
++    bool share_memory;
++    atomic_bool fallback;
++    struct rife_d3d11 *dx;
++    struct mp_sws_context *sws;
++#endif
+ };
+
+ struct rife_frames_fns {
+@@ -88,3 +101,13 @@ struct rife_frames_fns {
+ };
+
+ extern const struct rife_frames_fns rife_frames_memory;
++
++#ifdef _WIN32
++void *rife_d3d11_library(const char *option);
++int rife_d3d11_gpu(const struct rife_lib *lib, struct mp_image *img);
++void rife_d3d11_close(struct rife_frames *r);
++struct mp_image *rife_d3d11_input(struct rife_frames *r, rife *net, struct mp_image *src);
++struct mp_image *rife_d3d11_output(struct rife_frames *r, struct mp_image *like);
++const rife_shared *rife_d3d11_shared(struct mp_image *img);
++bool rife_d3d11_complete(struct mp_image *img);
++#endif
+diff --git a/video/filter/rife_frames_d3d11.c b/video/filter/rife_frames_d3d11.c
+new file mode 100644
+index 0000000..3b2829b
+--- /dev/null
++++ b/video/filter/rife_frames_d3d11.c
+@@ -0,0 +1,318 @@
++// SPDX-License-Identifier: LGPL-2.1-or-later
++// The worker owns the imports. The VO can retain a texture across a seek,
++// a new network or filter destruction, independently of the Vulkan import.
++#include <windows.h>
++#include <d3d11_4.h>
++#include <dxgi1_2.h>
++#include <stdatomic.h>
++
++#include "common/common.h"
++#include "common/msg.h"
++#include "osdep/io.h"
++#include "osdep/windows_utils.h"
++#include "video/fmt-conversion.h"
++#include "video/mp_image.h"
++#include "video/mp_image_pool.h"
++#include "video/sws_utils.h"
++#include "rife_frames.h"
++
++// Keep the DLL search independent of the process working directory.
++void *rife_d3d11_library(const char *option)
++{
++    wchar_t path[32768];
++    DWORD n = GetModuleFileNameW(NULL, path, MP_ARRAY_SIZE(path));
++    if (!n || n >= MP_ARRAY_SIZE(path))
++        return NULL;
++    wchar_t *base = wcsrchr(path, L'\\');
++    const wchar_t suffix[] = L"\\media\\rife\\rife.dll";
++    if (!base || base - path + MP_ARRAY_SIZE(suffix) > MP_ARRAY_SIZE(path))
++        return NULL;
++    memcpy(base, suffix, sizeof(suffix));
++    if (option && strcmp(option, "rife.dll")) {
++        wchar_t *requested = mp_from_utf8(NULL, option);
++        if (requested) {
++            for (wchar_t *p = requested; *p; p++)
++                if (*p == L'/')
++                    *p = L'\\';
++        }
++        bool same = requested && !lstrcmpiW(path, requested);
++        talloc_free(requested);
++        if (!same)
++            return NULL;
++    }
++    return LoadLibraryExW(path, NULL, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
++}
++
++enum { SLOT_COUNT = 16 };
++
++struct slot {
++    ID3D11Texture2D *texture;
++    ID3D11Fence *fence;
++    HANDLE event;
++    rife_shared use;
++    uint64_t serial;
++    atomic_bool busy;
++    atomic_int refs;
++};
++
++struct rife_d3d11 {
++    ID3D11Device *device;
++    ID3D11DeviceContext4 *ctx;
++    struct slot *slots[SLOT_COUNT];
++    rife *net;
++    LUID luid;
++    DXGI_FORMAT format;
++    int w, h;
++};
++
++static void unref(struct slot *s)
++{
++    if (atomic_fetch_sub(&s->refs, 1) != 1)
++        return;
++    SAFE_RELEASE(s->texture);
++    SAFE_RELEASE(s->fence);
++    if (s->event)
++        CloseHandle(s->event);
++    free(s);
++}
++
++static void release_image(void *arg)
++{
++    struct slot *s = arg;
++    atomic_store(&s->busy, false);
++    unref(s);
++}
++
++// Only after the last compute job, before passing the network to the cache.
++void rife_d3d11_close(struct rife_frames *r)
++{
++    struct rife_d3d11 *p = r->dx;
++    if (!p)
++        return;
++    for (int i = 0; i < SLOT_COUNT; i++) {
++        struct slot *s = p->slots[i];
++        if (s) {
++            if (s->use.memory)
++                r->lib->free_memory(p->net, s->use.memory);
++            unref(s);
++        }
++    }
++    SAFE_RELEASE(p->ctx);
++    SAFE_RELEASE(p->device);
++    free(p);
++    r->dx = NULL;
++}
++
++static bool adapter(ID3D11Device *device, LUID *luid)
++{
++    IDXGIDevice *dxgi = NULL;
++    IDXGIAdapter *a = NULL;
++    DXGI_ADAPTER_DESC desc;
++    bool ok = SUCCEEDED(ID3D11Device_QueryInterface(device, &IID_IDXGIDevice, (void **)&dxgi)) &&
++              SUCCEEDED(IDXGIDevice_GetAdapter(dxgi, &a)) &&
++              SUCCEEDED(IDXGIAdapter_GetDesc(a, &desc));
++    if (ok)
++        *luid = desc.AdapterLuid;
++    SAFE_RELEASE(a);
++    SAFE_RELEASE(dxgi);
++    return ok;
++}
++
++int rife_d3d11_gpu(const struct rife_lib *lib, struct mp_image *img)
++{
++    if (img->imgfmt != IMGFMT_D3D11 || !img->planes[0] || !lib->gpu_of_adapter)
++        return -1;
++    ID3D11Device *device = NULL;
++    ID3D11Texture2D_GetDevice((ID3D11Texture2D *)img->planes[0], &device);
++    LUID luid;
++    bool ok = adapter(device, &luid);
++    SAFE_RELEASE(device);
++    return ok ? lib->gpu_of_adapter(&luid) : -1;
++}
++
++static bool create_slot(struct rife_frames *r, ID3D11Device5 *dev, int i)
++{
++    struct rife_d3d11 *p = r->dx;
++    struct slot *s = calloc(1, sizeof(*s));
++    if (!s)
++        return false;
++    atomic_init(&s->refs, 1);
++    atomic_init(&s->busy, false);
++    p->slots[i] = s;
++    D3D11_TEXTURE2D_DESC desc = {
++        .Width = p->w, .Height = p->h, .MipLevels = 1, .ArraySize = 1,
++        .Format = p->format, .SampleDesc.Count = 1,
++        .Usage = D3D11_USAGE_DEFAULT,
++        .BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS,
++        .MiscFlags = D3D11_RESOURCE_MISC_SHARED | D3D11_RESOURCE_MISC_SHARED_NTHANDLE,
++    };
++    IDXGIResource1 *res = NULL;
++    HANDLE texture = NULL, fence = NULL;
++    s->event = CreateEventW(NULL, FALSE, FALSE, NULL);
++    if (s->event &&
++        SUCCEEDED(ID3D11Device_CreateTexture2D(p->device, &desc, NULL, &s->texture)) &&
++        SUCCEEDED(ID3D11Texture2D_QueryInterface(s->texture, &IID_IDXGIResource1, (void **)&res)) &&
++        SUCCEEDED(IDXGIResource1_CreateSharedHandle(res, NULL,
++                  DXGI_SHARED_RESOURCE_READ | DXGI_SHARED_RESOURCE_WRITE, NULL, &texture)) &&
++        SUCCEEDED(ID3D11Device5_CreateFence(dev, 0, D3D11_FENCE_FLAG_SHARED,
++                                           &IID_ID3D11Fence, (void **)&s->fence)) &&
++        SUCCEEDED(ID3D11Fence_CreateSharedHandle(s->fence, NULL, GENERIC_ALL, NULL, &fence))) {
++        rife_memory_info info = {
++            .kind = RIFE_HANDLE_D3D11_TEXTURE_NT, .handle = (intptr_t)texture,
++            .fence = (intptr_t)fence, .width = p->w, .height = p->h, .written = 1,
++            .format = p->format == DXGI_FORMAT_NV12 ? RIFE_NV12 : RIFE_P010,
++        };
++        s->use.memory = r->lib->import_nt(p->net, &info, RIFE_SYNC_D3D11_FENCE_NT,
++                                          (const uint8_t *)&p->luid);
++    }
++    if (texture)
++        CloseHandle(texture);
++    if (fence)
++        CloseHandle(fence);
++    SAFE_RELEASE(res);
++    return s->use.memory != NULL;
++}
++
++static bool open_pool(struct rife_frames *r, rife *net, struct mp_image *img,
++                      ID3D11Device *device, DXGI_FORMAT format)
++{
++    struct rife_d3d11 *p = r->dx = calloc(1, sizeof(*p));
++    if (!p)
++        return false;
++    p->device = device;
++    ID3D11Device_AddRef(device);
++    p->net = net;
++    p->format = format;
++    p->w = img->w;
++    p->h = img->h;
++    ID3D11Device5 *dev = NULL;
++    ID3D11DeviceContext *ctx = NULL;
++    ID3D11Multithread *mt = NULL;
++    ID3D11Device_GetImmediateContext(device, &ctx);
++    uint8_t actual[8];
++    bool ok = r->lib->import_nt && r->lib->free_memory && r->lib->device_luid &&
++              adapter(device, &p->luid) && r->lib->device_luid(net, actual) &&
++              !memcmp(actual, &p->luid, 8) &&
++              SUCCEEDED(ID3D11Device_QueryInterface(device, &IID_ID3D11Device5, (void **)&dev)) &&
++              SUCCEEDED(ID3D11DeviceContext_QueryInterface(ctx, &IID_ID3D11Multithread, (void **)&mt)) &&
++              ID3D11Multithread_GetMultithreadProtected(mt) &&
++              SUCCEEDED(ID3D11DeviceContext_QueryInterface(ctx, &IID_ID3D11DeviceContext4, (void **)&p->ctx));
++    for (int i = 0; ok && i < SLOT_COUNT; i++)
++        ok = create_slot(r, dev, i);
++    SAFE_RELEASE(mt);
++    SAFE_RELEASE(ctx);
++    SAFE_RELEASE(dev);
++    if (!ok)
++        rife_d3d11_close(r);
++    return ok;
++}
++
++static struct mp_image *lease(struct rife_frames *r, struct mp_image *like, bool input)
++{
++    struct rife_d3d11 *p = r->dx;
++    for (int i = 0; i < SLOT_COUNT; i++) {
++        struct slot *s = p->slots[i];
++        if (atomic_exchange(&s->busy, true))
++            continue;
++        atomic_fetch_add(&s->refs, 1);
++        struct mp_image *img = mp_image_new_custom_ref(like, s, release_image);
++        if (!img) {
++            release_image(s);
++            return NULL;
++        }
++        mp_image_copy_attributes(img, like);
++        img->planes[0] = (uint8_t *)s->texture;
++        img->planes[1] = NULL;
++        img->priv = s;
++        if (input) {
++            D3D11_BOX box = {0, 0, 0, p->w, p->h, 1};
++            ID3D11DeviceContext4_CopySubresourceRegion(p->ctx, (ID3D11Resource *)s->texture,
++                0, 0, 0, 0, (ID3D11Resource *)like->planes[0], (UINT)(uintptr_t)like->planes[1], &box);
++        }
++        // Also order reuse after outstanding VO reads on this immediate context.
++        s->use.wait = ++s->serial;
++        s->use.signal = input ? 0 : ++s->serial;
++        HRESULT hr = ID3D11DeviceContext4_Signal(p->ctx, s->fence, s->use.wait);
++        ID3D11DeviceContext4_Flush(p->ctx);
++        if (FAILED(hr))
++            mp_image_unrefp(&img);
++        return img;
++    }
++    return NULL;
++}
++
++static struct mp_image *from_decoder(struct rife_frames *r, rife *net, struct mp_image *img)
++{
++    ID3D11Texture2D *tex = (void *)img->planes[0];
++    if (!tex || ((img->w | img->h) & 1) || img->w <= 0 || img->h <= 0)
++        return NULL;
++    D3D11_TEXTURE2D_DESC desc;
++    ID3D11Texture2D_GetDesc(tex, &desc);
++    DXGI_FORMAT expected = img->params.hw_subfmt == IMGFMT_NV12 ? DXGI_FORMAT_NV12 : DXGI_FORMAT_P010;
++    if (desc.Format != expected || desc.MipLevels != 1 || desc.SampleDesc.Count != 1 ||
++        desc.Width < (UINT)img->w || desc.Height < (UINT)img->h ||
++        (uintptr_t)img->planes[1] >= desc.ArraySize)
++        return NULL;
++    ID3D11Device *device = NULL;
++    ID3D11Texture2D_GetDevice(tex, &device);
++    bool ok = r->dx ? r->dx->device == device && r->dx->format == expected &&
++                      r->dx->w == img->w && r->dx->h == img->h && r->dx->net == net
++                    : open_pool(r, net, img, device, expected);
++    SAFE_RELEASE(device);
++    return ok ? lease(r, img, true) : NULL;
++}
++
++struct mp_image *rife_d3d11_input(struct rife_frames *r, rife *net, struct mp_image *src)
++{
++    struct mp_image *img = atomic_load(&r->fallback) ? NULL : from_decoder(r, net, src);
++    if (img)
++        return img;
++    if (!atomic_exchange(&r->fallback, true))
++        MP_WARN(r, "D3D11 sharing unavailable, switching to share-memory=no\n");
++    struct mp_image *sw = mp_image_hw_download(src, NULL);
++    if (!sw)
++        return NULL;
++    int fmt = src->params.hw_subfmt == IMGFMT_NV12 ? IMGFMT_420P : pixfmt2imgfmt(AV_PIX_FMT_YUV420P10);
++    img = mp_image_alloc(fmt, src->w, src->h);
++    if (img) {
++        mp_image_copy_attributes(img, src);
++        if (!r->sws) {
++            r->sws = mp_sws_alloc(r->priv);
++            r->sws->log = r->log;
++        }
++        if (mp_sws_scale(r->sws, img, sw) < 0)
++            mp_image_unrefp(&img);
++    }
++    talloc_free(sw);
++    return img;
++}
++
++struct mp_image *rife_d3d11_output(struct rife_frames *r, struct mp_image *like)
++{
++    struct mp_image *img = lease(r, like, false);
++    if (!img) {
++        // Let the current job write planar samples if the VO holds all slots.
++        // The worker will download subsequent decoder frames.
++        if (!atomic_exchange(&r->fallback, true))
++            MP_WARN(r, "D3D11 output slot unavailable, switching to share-memory=no\n");
++        int fmt = like->params.hw_subfmt == IMGFMT_NV12 ? IMGFMT_420P : pixfmt2imgfmt(AV_PIX_FMT_YUV420P10);
++        img = mp_image_alloc(fmt, like->w, like->h);
++        if (img)
++            mp_image_copy_attributes(img, like);
++    }
++    return img;
++}
++
++const rife_shared *rife_d3d11_shared(struct mp_image *img)
++{
++    struct slot *s = img->priv;
++    return &s->use;
++}
++
++bool rife_d3d11_complete(struct mp_image *img)
++{
++    struct slot *s = img->priv;
++    return SUCCEEDED(ID3D11Fence_SetEventOnCompletion(s->fence, s->use.signal, s->event)) &&
++           WaitForSingleObject(s->event, 2000) == WAIT_OBJECT_0 &&
++           ID3D11Fence_GetCompletedValue(s->fence) == s->use.signal;
++}
+diff --git a/video/filter/rife_frames_memory.c b/video/filter/rife_frames_memory.c
+index b179ba6..d781c7c 100644
+--- a/video/filter/rife_frames_memory.c
++++ b/video/filter/rife_frames_memory.c
+@@ -58,6 +58,12 @@ static struct mp_pin *init(struct rife_frames *r)
+         if (planar(&fmt, n))
+             mp_autoconvert_add_imgfmt(conv, n, 0);
+     }
++#ifdef _WIN32
++    if (r->share_memory) {
++        mp_autoconvert_add_imgfmt(conv, IMGFMT_D3D11, IMGFMT_NV12);
++        mp_autoconvert_add_imgfmt(conv, IMGFMT_D3D11, IMGFMT_P010);
++    }
++#endif
+     mp_pin_connect(conv->f->pins[0], r->f->ppins[0]);
+     return conv->f->pins[1];
+ }
+@@ -69,6 +75,11 @@ static void uninit(struct rife_frames *r)
+ static bool accepts(struct rife_frames *r, struct mp_image *img)
+ {
+     struct mp_regular_imgfmt fmt;
++#ifdef _WIN32
++    if (img->imgfmt == IMGFMT_D3D11)
++        return r->share_memory && (img->params.hw_subfmt == IMGFMT_NV12 ||
++                                   img->params.hw_subfmt == IMGFMT_P010);
++#endif
+     return planar(&fmt, img->imgfmt);
+ }
+
+@@ -80,6 +91,13 @@ static struct mp_image *import(struct rife_frames *r, struct mp_image *img)
+ static void describe(struct rife_frames *r, struct mp_image *img, rife_video *v)
+ {
+     struct mp_regular_imgfmt fmt;
++#ifdef _WIN32
++    if (img->imgfmt == IMGFMT_D3D11) {
++        v->bits = img->params.hw_subfmt == IMGFMT_P010 ? 10 : 8;
++        v->subsample_x = v->subsample_y = 1;
++        return;
++    }
++#endif
+     planar(&fmt, img->imgfmt);
+     v->bits = fmt.component_size * 8 + fmt.component_pad;
+     v->subsample_x = fmt.chroma_xs;
+@@ -97,6 +115,10 @@ static bool configure(struct rife_frames *r, struct mp_image *img, const rife_vi
+ static struct mp_image *new_output(struct rife_frames *r, struct mp_image *like)
+ {
+     struct priv *p = r->priv;
++#ifdef _WIN32
++    if (like->imgfmt == IMGFMT_D3D11)
++        return rife_d3d11_output(r, like);
++#endif
+     struct mp_image *img = mp_image_pool_get(p->pool, like->imgfmt, p->w, p->h);
+     if (img)
+         mp_image_copy_attributes(img, like);
+@@ -105,6 +127,13 @@ static struct mp_image *new_output(struct rife_frames *r, struct mp_image *like)
+
+ static void as_input(struct mp_image *img, rife_frame *frame)
+ {
++#ifdef _WIN32
++    if (img->imgfmt == IMGFMT_D3D11) {
++        frame->shared = rife_d3d11_shared(img);
++        frame->chroma_location = MPMAX(img->params.chroma_location - PL_CHROMA_LEFT, 0);
++        return;
++    }
++#endif
+     for (int n = 0; n < 3; n++) {
+         frame->plane[n] = img->planes[n];
+         frame->stride[n] = img->stride[n];
+@@ -115,6 +144,12 @@ static void as_input(struct mp_image *img, rife_frame *frame)
+
+ static void as_output(struct mp_image *img, rife_output *out)
+ {
++#ifdef _WIN32
++    if (img->imgfmt == IMGFMT_D3D11) {
++        out->shared = rife_d3d11_shared(img);
++        return;
++    }
++#endif
+     for (int n = 0; n < 3; n++) {
+         out->plane[n] = img->planes[n];
+         out->stride[n] = img->stride[n];
+@@ -124,6 +159,16 @@ static void as_output(struct mp_image *img, rife_output *out)
+ static bool compare(struct rife_frames *r, rife *net, const rife_video *v,
+                     const rife_frame *a, const rife_frame *b, rife_change *change)
+ {
++#ifdef _WIN32
++    if (a->shared || b->shared) {
++        if (r->lib->compare_on_gpu(net, a, b, change) != RIFE_OK) {
++            if (!atomic_exchange(&r->fallback, true))
++                MP_WARN(r, "D3D11 comparison failed, switching to share-memory=no\n");
++            *change = (rife_change){.cut = 1};
++        }
++        return true;
++    }
++#endif
+     rife_video given = *v;
+     if (v->given_width) {
+         given.width = v->given_width;
+diff --git a/video/filter/vf_rife.c b/video/filter/vf_rife.c
+index 0c269f8..3f87f2b 100644
+--- a/video/filter/vf_rife.c
++++ b/video/filter/vf_rife.c
+@@ -76,6 +76,7 @@ struct opts {
+     int network_lines;
+     int max_width;
+     int max_height;
++    bool share_memory;
+     int gpu_mhz;
+     double share; // of the time between output frames that the GPU may take
+ };
+@@ -289,7 +290,8 @@ static void open_network(struct opening *o)
+ {
+     struct priv *p = o->p;
+     bool any = p->opts->gpu == ANY_GPU;
+-    o->gpu = any ? p->lib.best_gpu() : p->opts->gpu;
++    if (!any || o->gpu < 0)
++        o->gpu = any ? p->lib.best_gpu() : p->opts->gpu;
+     rife_options options = {
+         .model = p->model,
+         .gpu = o->gpu,
+@@ -476,6 +478,9 @@ static void close_network(struct priv *p)
+     while (unfinished(p) || p->running)
+         mp_cond_wait(&p->wakeup, &p->lock);
+     mp_mutex_unlock(&p->lock);
++#ifdef _WIN32
++    rife_d3d11_close(&p->frames);
++#endif
+     if (p->r)
+         keep(p, p->r, p->gpu, &p->video);
+     p->r = NULL;
+@@ -536,6 +541,11 @@ static bool ready_network(struct priv *p, struct mp_image *img)
+         struct opening *o = talloc_zero(NULL, struct opening);
+         o->p = p;
+         o->video = v;
++        o->gpu = -1;
++#ifdef _WIN32
++        if (p->frames.share_memory)
++            o->gpu = rife_d3d11_gpu(&p->lib, img);
++#endif
+         if (mp_thread_create(&p->opener, opener, o)) {
+             talloc_free(o);
+             return false;
+@@ -584,6 +594,15 @@ static void compute(struct priv *p, struct job *j)
+     j->failed = j->b ? p->lib.interpolate(p->r, &j->fa, &j->fb, j->t, j->level, &out)
+                      : p->lib.pass(p->r, &j->fa, &out);
+     j->spent = mp_time_ns() - start;
++#ifdef _WIN32
++    if (out.shared) {
++        if (j->failed || !rife_d3d11_complete(j->out)) {
++            j->failed = true;
++            if (!atomic_exchange(&p->frames.fallback, true))
++                MP_WARN(p, "D3D11 output failed, switching to share-memory=no\n");
++        }
++    } else
++#endif
+     if (j->failed)
+         fail(p, p->lib.error());
+     mp_mutex_lock(&p->lock);
+@@ -668,6 +687,15 @@ static bool put_job(struct priv *p, int generation, struct job *j, double pts)
+     compute(p, j);
+     p->spent += j->spent;
+     bool ok = !j->failed;
++#ifdef _WIN32
++    if (!ok && j->fa.shared) {
++        j->a->pts = img->pts;
++        put(p, generation, MAKE_FRAME(MP_FRAME_VIDEO, j->a), NULL);
++        j->a = NULL;
++        free_job(j);
++        return true;
++    }
++#endif
+     if (ok) {
+         put(p, generation, MAKE_FRAME(MP_FRAME_VIDEO, img), NULL);
+         j->out = NULL;
+@@ -764,7 +792,8 @@ static bool put_source(struct priv *p, int generation, struct source *s, double
+     mp_mutex_lock(&p->lock);
+     p->passed++;
+     mp_mutex_unlock(&p->lock);
+-    if (p->video.given_width || p->frames.fns->of_decoder) {
++    // Do not let the VO sample a texture while Vulkan owns it for reading.
++    if (p->video.given_width || p->frames.fns->of_decoder || s->img->imgfmt == IMGFMT_D3D11) {
+         struct job *j = new_job(p, s, NULL);
+         return j && put_job(p, generation, j, pts);
+     }
+@@ -1018,6 +1047,21 @@ static bool take(struct priv *p, int generation, struct mp_frame frame)
+         set_state(p, OPENING);
+         return put_unchanged(p, generation, img);
+     }
++#ifdef _WIN32
++    if (img->imgfmt == IMGFMT_D3D11) {
++        struct mp_image *converted = rife_d3d11_input(&p->frames, p->r, img);
++        if (!converted) {
++            fail(p, "D3D11 download failed");
++            return put_unchanged(p, generation, img);
++        }
++        talloc_free(img);
++        img = converted;
++    }
++    if (p->last.img && p->last.img->imgfmt != img->imgfmt) {
++        mp_image_unrefp(&p->last.img);
++        p->shown = NULL;
++    }
++#endif
+     set_state(p, WORKING);
+
+     struct source b = {img, evened(p, img), ++p->ids};
+@@ -1294,12 +1338,20 @@ static const struct mp_filter_info vf_rife_filter = {
+
+ static bool load_library(struct priv *p)
+ {
++#ifdef _WIN32
++    void *h = rife_d3d11_library(p->opts->library);
++    if (!h) {
++        MP_ERR(p, "Cannot open the application media/rife/rife.dll\n");
++        return false;
++    }
++#else
+     void *h = dlopen(p->opts->library, RTLD_NOW | RTLD_LOCAL);
+     if (!h) {
+         MP_ERR(p, "%s\n", dlerror());
+         return false;
+     }
+-    struct rife_lib l;
++#endif
++    struct rife_lib l = {0};
+ #define LOAD(field, name) \
+     if (!(l.field = (void *)dlsym(h, name))) { \
+         MP_ERR(p, "%s has no " name "\n", p->opts->library); \
+@@ -1320,6 +1372,13 @@ static bool load_library(struct priv *p)
+     LOAD(error_code, "rife_error_code")
+     LOAD(best_gpu, "rife_best_gpu")
+     LOAD(describe_gpu, "rife_describe_gpu")
++#ifdef _WIN32
++    // An older, independently updated DLL still has the planar path.
++    l.gpu_of_adapter = (void *)dlsym(h, "rife_gpu_of_adapter");
++    l.device_luid = (void *)dlsym(h, "rife_get_device_luid");
++    l.import_nt = (void *)dlsym(h, "rife_import_d3d11_v1");
++    l.free_memory = (void *)dlsym(h, "rife_free_memory");
++#endif
+ #undef LOAD
+     p->lib = l;
+     return true;
+@@ -1371,6 +1430,10 @@ static struct mp_filter *vf_rife_create(struct mp_filter *parent, void *options)
+         .f = f,
+         .lib = &p->lib,
+     };
++#ifdef _WIN32
++    atomic_init(&p->frames.fallback, false);
++    p->frames.share_memory = p->opts->share_memory && !p->opts->max_width && !p->opts->max_height;
++#endif
+     p->max_in = p->frames.fns->of_decoder ? 1 : MAX_IN;
+     p->max_out = p->frames.fns->of_decoder ? 5 : MAX_OUT;
+     p->frames.priv = talloc_zero_size(p, p->frames.fns->priv_size);
+@@ -1426,6 +1489,9 @@ static const m_option_t vf_opts_fields[] = {
+     {"network-lines", OPT_INT(network_lines), M_RANGE(0, 16384)},
+     {"max-width", OPT_INT(max_width), M_RANGE(0, 16384)},
+     {"max-height", OPT_INT(max_height), M_RANGE(0, 16384)},
++#ifdef _WIN32
++    {"share-memory", OPT_BOOL(share_memory)},
++#endif
+     {"gpu-mhz", OPT_INT(gpu_mhz), M_RANGE(0, 10000)},
+     {"share", OPT_DOUBLE(share), M_RANGE(0.01, 1)},
+     {0}
+@@ -1438,6 +1504,7 @@ const struct mp_user_filter_entry vf_rife = {
+         .priv_size = sizeof(OPT_BASE_STRUCT),
+         .priv_defaults = &(const OPT_BASE_STRUCT) {
+             .library = LIBRARY,
++            .share_memory = true,
+             .gpu = ANY_GPU,
+             .level = "quality",
+             .share = 0.7,

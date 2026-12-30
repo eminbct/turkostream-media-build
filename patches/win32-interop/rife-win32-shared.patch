@@ -1,0 +1,376 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 6b7f441..a2d3fb4 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -99,6 +99,9 @@ function(rife_vulkan name kind kernels)
+     target_sources(${name} PRIVATE src/engine/vulkan/android.cpp)
+     target_link_libraries(${name} PRIVATE nativewindow log)
+   else()
++    if(WIN32)
++      target_compile_definitions(${name} PRIVATE RIFE_WIN32_INTEROP=1)
++    endif()
+     target_sources(${name} PRIVATE src/engine/vulkan/cuda_memory.cpp src/engine/vulkan/shared.cpp $<$<BOOL:${WIN32}>:src/engine/vulkan/direct3d.cpp>)
+   endif()
+   if(RIFE_HEXAGON_SDK)
+diff --git a/include/rife.h b/include/rife.h
+index c0bca33..32663a3 100644
+--- a/include/rife.h
++++ b/include/rife.h
+@@ -64,6 +64,7 @@ typedef enum rife_handle {
+   RIFE_OPAQUE_WIN32 = 3,    // Windows: a HANDLE, exported by Vulkan or CUDA on the same GPU
+   RIFE_D3D11_TEXTURE = 4,   // Windows: an ID3D11Texture2D*, any one: also the array of a decoder, without flags for sharing
+   RIFE_D3D12_RESOURCE = 5,  // Windows: an ID3D12Resource*, a texture in the state COMMON during the calls
++  RIFE_HANDLE_D3D11_TEXTURE_NT = 6, // single-slice shared NT texture, see rife_import_d3d11_v1
+ } rife_handle;
+
+ typedef enum rife_format {
+@@ -275,6 +276,19 @@ RIFE_API const char* rife_gpu_kernels(int gpu);  // "matrix 16x16x16": those for
+ RIFE_API const char* rife_gpu_driver(int gpu);   // name and version: "NVIDIA 590.44.01"
+ // The number of the GPU that Windows calls by this LUID, 8 bytes: DXGI_ADAPTER_DESC.AdapterLuid, ID3D12Device::GetAdapterLuid. Negative: none that Vulkan has
+ RIFE_API int rife_gpu_of_adapter(const void* luid);
++
++#ifdef _WIN32
++// Select options.gpu with rife_gpu_of_adapter. Verify the actual network after
++// opening it (1 = valid, 0 = unavailable), including when reusing a network.
++RIFE_API int rife_get_device_luid(const rife* r, uint8_t luid_out[8]);
++enum { RIFE_SYNC_D3D11_FENCE_NT = 1, RIFE_SYNC_KEYED_MUTEX = 2 };
++// Both NT handles are borrowed until this call returns. One allocation per
++// NV12/P010 texture, P010 codes in bits 15..6. Copy array slices to slot 0.
++// Fence: supply info.fence and increasing wait/signal values per texture.
++// Keyed: info.fence and wait/signal are zero. D3D releases key 1 before
++// calling, then acquires key 1 after return. No concurrent D3D access.
++RIFE_API rife_memory* rife_import_d3d11_v1(rife* r, const rife_memory_info* info, int sync, const uint8_t luid[8]);
++#endif
+ RIFE_API const char* rife_gpu_id(int gpu);  // stays the same when the order of the GPUs changes; the UUID that also nvidia-smi shows
+
+ // What the engine does with a feature of a GPU
+diff --git a/src/engine/vulkan/device.h b/src/engine/vulkan/device.h
+index 1bc5530..9f8b936 100644
+--- a/src/engine/vulkan/device.h
++++ b/src/engine/vulkan/device.h
+@@ -50,6 +50,7 @@ struct Device : MatrixSteps {
+   bool code_images = false;       // images of frames with 16 bits per sample hold the codes in fp16, not in UNORM: WebGPU does not filter that
+   bool asked = false;             // which values a lane holds (Network::ask_places, ask_rows)
+   bool filter_rows = false;       // of the steps 16 x 8 it holds B by rows too, else by columns (matrix.slang)
++  bool keyed_mutex = false;
+   bool timelines = false;         // semaphores that count, as other programs share them (shared.h)
+   bool planes_alike = false;      // an image with two planes lies in memory as Direct3D's texture does (shared.cpp)
+   bool in_order = false;          // WebGPU: every launch waits for the one before it, also those that write other parts of a buffer
+diff --git a/src/engine/vulkan/engine.cpp b/src/engine/vulkan/engine.cpp
+index f5b6dec..88794e5 100644
+--- a/src/engine/vulkan/engine.cpp
++++ b/src/engine/vulkan/engine.cpp
+@@ -40,6 +40,9 @@
+ #elif !defined(RIFE_CUDA) && !defined(RIFE_METAL)
+ #include "cuda_memory.h"
+ #include "shared.h"
++#ifdef RIFE_WIN32_INTEROP
++#include <vulkan/vulkan_win32.h>
++#endif
+ #define RIFE_SHARED_FRAMES
+ #endif
+ #ifdef RIFE_HEXAGON
+@@ -146,7 +149,7 @@ struct VulkanEngine::State {
+       if (use) shared.wait(*use);
+   }
+   void signal(const Job& job, const rife_output& out) {
+-    if (out.shared) shared.deliver(job.number, *out.shared);
++    if (out.shared) shared.deliver(job.number, *out.shared, job.done);
+   }
+   // Before the GPU gets what was recorded: waits for the copies of frames that have begun meanwhile
+   void arrive(const Job& job) { shared.arrive(job.number), cuda.finish(); }
+@@ -582,6 +585,26 @@ class VulkanEngine::State::Recording {
+   Recording& operator=(const Recording&) = delete;
+   VkCommandBuffer commands() const { return job.pieces[pieces - 1]; }  // for copies: the next launch may be in another piece
+
++  // Acquire only textures referenced by this recording. Cached inputs need
++  // no acquisition. A split recording releases the same key after each part.
++#ifdef RIFE_WIN32_INTEROP
++  VkDeviceMemory keyed[3] = {};
++  uint64_t keys[3] = {1, 1, 1};
++  uint32_t timeouts[3] = {2000, 2000, 2000};
++  VkWin32KeyedMutexAcquireReleaseInfoKHR sync = {VK_STRUCTURE_TYPE_WIN32_KEYED_MUTEX_ACQUIRE_RELEASE_INFO_KHR, nullptr, 0, keyed, keys, timeouts, 0, keyed, keys};
++  void remember(const rife_shared& use) {
++    const VkDeviceMemory m = SharedFrames::keyed(use);
++    if (!m || std::find(keyed, keyed + sync.acquireCount, m) != keyed + sync.acquireCount) return;
++    if (sync.acquireCount >= 3) throw Failure(RIFE_BAD_ARGUMENT, "too many keyed textures");
++    keyed[sync.acquireCount++] = m;
++    sync.releaseCount = sync.acquireCount;
++  }
++  const void* extra() const { return sync.acquireCount ? &sync : nullptr; }
++#else
++  void remember(const rife_shared&) {}
++  const void* extra() const { return nullptr; }
++#endif
++
+   void add(const Launch& l) {
+     constexpr float kPiece = 1.5f;
+     const bool room = stamps + 4 < kStamps;
+@@ -658,10 +681,10 @@ void VulkanEngine::State::submit(Recording& work) {
+   }
+   Job& job = work.job;
+   arrive(job), work.sent = true;
+-  if (work.arrive.empty() && !work.fetches) return vk.submit(job.pieces.front(), job.done);
++  if (!work.extra() && work.arrive.empty() && !work.fetches) return vk.submit(job.pieces.front(), job.done);
+   vk.send_setup();
+   vk.send(Vulkan::kCompute, job.pieces.front(), std::exchange(work.arrive, {}), work.fetches ? job.made : VK_NULL_HANDLE,
+-          work.fetches ? VK_NULL_HANDLE : job.done);
++          work.fetches ? VK_NULL_HANDLE : job.done, work.extra());
+   if (work.fetches) vk.send(Vulkan::kOut, job.fetch, {job.made}, VK_NULL_HANDLE, job.done);
+ }
+
+@@ -692,7 +715,7 @@ void VulkanEngine::State::submit_pieces(Recording& work, std::unique_lock<std::m
+   for (size_t i = 0; i < work.pieces; ++i) {
+     sleeper.until(quiet_until);
+     const Clock::time_point start = Clock::now();
+-    vk.enqueue(work.job.pieces[i], work.job.done);
++    vk.enqueue(work.job.pieces[i], work.job.done, work.extra());
+     vk.wait(work.job.done);
+     const Clock::time_point now = Clock::now();
+     quiet_until = now + std::chrono::duration_cast<Clock::duration>((now - start) * gap.load());
+@@ -788,7 +811,7 @@ int VulkanEngine::State::place(Recording& work, int i, const rife_frame& f, int
+     system_buffers().read(c, work.job.number, i, f.buffer, slot);
+   }
+ #elif defined(RIFE_SHARED_FRAMES)
+-  if (f.shared) shared.read(c, work.job.number, i, *f.shared, slot);
++  if (f.shared) work.remember(*f.shared), shared.read(c, work.job.number, i, *f.shared, slot);
+ #endif
+   size_t at = 0;
+   if (frames.samples && !f.buffer) {
+@@ -846,7 +869,7 @@ void VulkanEngine::State::deliver(Recording& work, const rife_output& out, int c
+   (void)chroma_location;
+ #endif
+ #ifdef RIFE_SHARED_FRAMES
+-  if (out.shared) shared.write(work.commands(), work.job.number, *out.shared);
++  if (out.shared) work.remember(*out.shared), shared.write(work.commands(), work.job.number, *out.shared);
+ #endif
+   if (out.buffer) return;
+   const bool there = vk.on_gpu(out.plane[0], out.stride[0]);
+diff --git a/src/engine/vulkan/shared.cpp b/src/engine/vulkan/shared.cpp
+index 9a2482d..45223c0 100644
+--- a/src/engine/vulkan/shared.cpp
++++ b/src/engine/vulkan/shared.cpp
+@@ -39,6 +39,8 @@ int planes_of(const rife_memory_info& s) { return kFormats[s.format].plane[1] ?
+ VkExternalMemoryHandleTypeFlagBits kind_of(const rife_memory_info& s) {
+   switch (s.kind) {
+ #ifdef _WIN32
++    case RIFE_HANDLE_D3D11_TEXTURE_NT:
++      return VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D11_TEXTURE_BIT;
+     case RIFE_OPAQUE_WIN32:
+       return VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT;
+ #else
+@@ -65,6 +67,7 @@ int duplicate(intptr_t file) {  // for the driver, to which a descriptor belongs
+ // An image that is all of an allocation of somebody else
+ struct SharedFrames::Texture {
+   Texture(const Vulkan& vk, VkExternalMemoryHandleTypeFlagBits kind, intptr_t handle, uint64_t size, const Format& format, Size n, bool written);
++  explicit Texture(const Vulkan& vulkan) : vk(vulkan) {}
+   ~Texture() {
+     for (const VkImageView v : view)
+       if (v) vk.DestroyImageView(vk.dev, v, nullptr);
+@@ -155,9 +158,9 @@ VkDeviceMemory opened(const Vulkan& vk, VkExternalMemoryHandleTypeFlagBits kind,
+
+ SharedFrames::Texture::Texture(const Vulkan& vulkan, VkExternalMemoryHandleTypeFlagBits kind, intptr_t handle, uint64_t size, const Format& format, Size n,
+                                bool written)
+-    : vk(vulkan) {
++    : Texture(vulkan) {  // release partially created images on unsupported views
+   const int planes = format.plane[1] ? 2 : 1;
+-  const VkExternalMemoryImageCreateInfo shared = {VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO, nullptr, kind};
++  const VkExternalMemoryImageCreateInfo shared = {VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO, nullptr, static_cast<VkExternalMemoryHandleTypeFlags>(kind)};
+   const VkImageCreateInfo ci = {VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+                                 &shared,
+                                 planes == 2 ? VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | VK_IMAGE_CREATE_EXTENDED_USAGE_BIT : VkImageCreateFlags{0},
+@@ -199,6 +202,11 @@ rife_memory* SharedFrames::import(const rife_memory_info& given) {
+   auto m = std::make_unique<rife_memory>(vk_, given);
+   rife_memory_info& s = m->s;  // NOLINT(misc-const-correctness): on Windows it is filled in
+ #ifdef _WIN32
++  if (s.kind == RIFE_HANDLE_D3D11_TEXTURE_NT) {
++    require(vk_.d.planes_alike && s.handle && !s.size && s.width > 0 && s.height > 0 && !((s.width | s.height) & 1), "unsupported NT texture");
++    require((s.format == RIFE_NV12 && frames_.video.bits == 8) || (s.format == RIFE_P010 && frames_.video.bits == 10), "video depth mismatch");
++    require(s.fence || vk_.d.keyed_mutex, "no Win32 keyed mutex");
++  }
+   if (s.kind == RIFE_D3D11_TEXTURE || s.kind == RIFE_D3D12_RESOURCE) m->direct3d = std::make_unique<direct3d::Texture>(s);
+ #endif
+   require_format(s);
+@@ -236,7 +244,7 @@ bool SharedFrames::owns(const rife_memory* memory) const {
+ }
+
+ void SharedFrames::import_rows(rife_memory& m) const {
+-  const VkExternalMemoryBufferCreateInfo shared = {VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO, nullptr, kind_of(m.s)};
++  const VkExternalMemoryBufferCreateInfo shared = {VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO, nullptr, static_cast<VkExternalMemoryHandleTypeFlags>(kind_of(m.s))};
+   const VkBufferCreateInfo ci = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, &shared, 0, m.s.size, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT};
+   Vulkan::check(vk_.CreateBuffer(vk_.dev, &ci, nullptr, &m.rows.b), "buffer in shared memory");
+   VkMemoryRequirements needed;
+@@ -253,7 +261,8 @@ void SharedFrames::import_fence(rife_memory& m) const {
+   Vulkan::check(vk_.CreateSemaphore(vk_.dev, &ci, nullptr, &m.fence), "fence");
+ #ifdef _WIN32
+   const auto handle = reinterpret_cast<HANDLE>(m.s.fence);
+-  constexpr VkExternalSemaphoreHandleTypeFlagBits kKind = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_WIN32_BIT;
++  const auto kKind = m.s.kind == RIFE_HANDLE_D3D11_TEXTURE_NT ? VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_D3D12_FENCE_BIT
++                                                            : VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_WIN32_BIT;
+   const VkImportSemaphoreWin32HandleInfoKHR from = {VK_STRUCTURE_TYPE_IMPORT_SEMAPHORE_WIN32_HANDLE_INFO_KHR, nullptr, m.fence, 0, kKind, handle, nullptr};
+   Vulkan::check(function<PFN_vkImportSemaphoreWin32HandleKHR>(vk_, "vkImportSemaphoreWin32HandleKHR")(vk_.dev, &from), what);
+ #else
+@@ -270,6 +279,10 @@ void SharedFrames::import_fence(rife_memory& m) const {
+ // By the processor, not by the GPU: work that the GPU has and that waits for nothing could never be taken back
+ void SharedFrames::wait(const rife_shared& use) const {
+ #ifdef _WIN32
++  if (use.memory->s.kind == RIFE_HANDLE_D3D11_TEXTURE_NT) {
++    require(use.slice == 0, "copy decoder array slices into a single-slice NT texture");
++    require(!use.signal || use.signal > use.wait, "D3D11 signal must follow the wait");
++  }
+   if (use.memory->direct3d) return use.memory->direct3d->wait(use.wait);
+ #endif
+   constexpr uint64_t kLongest = 2'000'000'000;
+@@ -285,7 +298,13 @@ void SharedFrames::arrive(int job) {
+   for (const auto& wait : std::exchange(pending_[job], {})) wait();
+ }
+
+-void SharedFrames::deliver(int job, const rife_shared& use) {
++VkDeviceMemory SharedFrames::keyed(const rife_shared& use) {
++  const rife_memory& m = *use.memory;
++  return m.s.kind == RIFE_HANDLE_D3D11_TEXTURE_NT && !m.fence ? m.texture->memory : VK_NULL_HANDLE;
++}
++
++void SharedFrames::deliver(int job, const rife_shared& use, VkFence done) {
++  (void)done;
+ #ifdef _WIN32
+   if (const auto& theirs = use.memory->direct3d) {
+     if (use.memory->texture && use.memory->s.written) return theirs->signal(use.signal);
+@@ -295,6 +314,9 @@ void SharedFrames::deliver(int job, const rife_shared& use) {
+   (void)job;
+ #endif
+   if (!use.signal) return;
++#ifdef _WIN32
++  if (use.memory->s.kind == RIFE_HANDLE_D3D11_TEXTURE_NT) return vk_.signal_external(use.memory->fence, use.signal, done);
++#endif
+   const VkSemaphoreSignalInfo of = {VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO, nullptr, use.memory->fence, use.signal};
+   Vulkan::check(function<PFN_vkSignalSemaphore>(vk_, "vkSignalSemaphore")(vk_.dev, &of), "a fence of another program");
+ }
+@@ -409,7 +431,7 @@ void SharedFrames::read(VkCommandBuffer c, int job, int which, const rife_shared
+ void SharedFrames::write(VkCommandBuffer c, int job, const rife_shared& use) {
+   const rife_memory& m = *use.memory;
+   const rife_memory_info& s = m.s;
+-  require(s.written || s.format == RIFE_ROWS || s.kind >= RIFE_D3D11_TEXTURE, "the texture was not imported for outputs (`written`)");
++  require(s.written || s.format == RIFE_ROWS || s.kind == RIFE_D3D11_TEXTURE || s.kind == RIFE_D3D12_RESOURCE, "the texture was not imported for outputs (`written`)");
+   const Size n = frames_.plane[0].size;
+   const Texture* two[2];
+   textures(job, 2, use, two);
+diff --git a/src/engine/vulkan/shared.h b/src/engine/vulkan/shared.h
+index 1bca7b7..35073a9 100644
+--- a/src/engine/vulkan/shared.h
++++ b/src/engine/vulkan/shared.h
+@@ -24,7 +24,8 @@ class SharedFrames {
+   void read(VkCommandBuffer c, int job, int which, const rife_shared& use, int slot);
+   void write(VkCommandBuffer c, int job, const rife_shared& use);  // records: the output frame
+   void arrive(int job);                                            // waits for the copies that `read` has begun: before the GPU gets what was recorded
+-  void deliver(int job, const rife_shared& use);                   // when the GPU has done that: to the caller, with the signal
++  static VkDeviceMemory keyed(const rife_shared& use);
++  void deliver(int job, const rife_shared& use, VkFence done);                   // when the GPU has done that: to the caller, with the signal
+
+   struct Texture;  // of another interface, opened by Vulkan
+
+diff --git a/src/engine/vulkan/vulkan.cpp b/src/engine/vulkan/vulkan.cpp
+index f1de11a..d3282e9 100644
+--- a/src/engine/vulkan/vulkan.cpp
++++ b/src/engine/vulkan/vulkan.cpp
+@@ -538,6 +538,9 @@ void Vulkan::create_device() {
+   if (d.cubic) use.push_back("VK_EXT_filter_cubic");
+   const bool tile = want("VK_QCOM_tile_memory_heap");
+   // share, shared.h
++#ifdef RIFE_WIN32_INTEROP
++  d.keyed_mutex = want("VK_KHR_win32_keyed_mutex");
++#endif
+   for (const char* const e : {"VK_KHR_external_memory_fd", "VK_EXT_external_memory_dma_buf", "VK_KHR_external_semaphore_fd", "VK_KHR_external_memory_win32",
+                               "VK_KHR_external_semaphore_win32"})
+     want(e);
+@@ -1311,12 +1314,21 @@ std::vector<uint64_t> Vulkan::ticks(VkQueryPool pool, uint32_t n) const {
+
+ void Vulkan::end(VkCommandBuffer c) const { check(EndCommandBuffer(c), "command buffer"); }
+
+-void Vulkan::enqueue(VkCommandBuffer c, VkFence done) { send(kCompute, c, {}, VK_NULL_HANDLE, done); }
++// Some Win32 drivers do not propagate vkSignalSemaphore to ID3D11Fence.
++// Queue the signal only after the final computation (including any retry).
++void Vulkan::signal_external(VkSemaphore semaphore, uint64_t value, VkFence done) {
++  const VkTimelineSemaphoreSubmitInfo timeline = {VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO, nullptr, 0, nullptr, 1, &value};
++  send(kCompute, VK_NULL_HANDLE, {}, semaphore, done, &timeline);
++  check(WaitForFences(dev, 1, &done, VK_TRUE, 2'000'000'000), "D3D11 fence signal");
++  check(ResetFences(dev, 1, &done), "D3D11 signal completion");
++}
++
++void Vulkan::enqueue(VkCommandBuffer c, VkFence done, const void* next) { send(kCompute, c, {}, VK_NULL_HANDLE, done, next); }
+
+-void Vulkan::send(Lane lane, VkCommandBuffer c, const std::vector<VkSemaphore>& after, VkSemaphore then, VkFence done) {
++void Vulkan::send(Lane lane, VkCommandBuffer c, const std::vector<VkSemaphore>& after, VkSemaphore then, VkFence done, const void* next) {
+   const std::vector<VkPipelineStageFlags> stages(after.size(), VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+   const VkSubmitInfo si = {
+-      VK_STRUCTURE_TYPE_SUBMIT_INFO, nullptr, static_cast<uint32_t>(after.size()), after.data(), stages.data(), c ? 1u : 0u, &c, then ? 1u : 0u, &then};
++      VK_STRUCTURE_TYPE_SUBMIT_INFO, next, static_cast<uint32_t>(after.size()), after.data(), stages.data(), c ? 1u : 0u, &c, then ? 1u : 0u, &then};
+   const std::lock_guard<std::mutex> lock(queue_mutex_);
+   check(QueueSubmit(lane == kCompute ? queue_ : beside_[lane - kIn], 1, &si, done), "starting work on the GPU");
+ }
+diff --git a/src/engine/vulkan/vulkan.h b/src/engine/vulkan/vulkan.h
+index 0abdae7..1e08c6f 100644
+--- a/src/engine/vulkan/vulkan.h
++++ b/src/engine/vulkan/vulkan.h
+@@ -207,12 +207,13 @@ class Vulkan {
+   void submit(VkCommandBuffer c, VkFence done);  // one thread at a time
+   // The same in two parts: what new things need, by the thread that makes them; and the work, by any thread
+   void send_setup();
+-  void enqueue(VkCommandBuffer c, VkFence done);
++  void signal_external(VkSemaphore semaphore, uint64_t value, VkFence done);
++  void enqueue(VkCommandBuffer c, VkFence done, const void* next = nullptr);
+   void wait(VkFence done) const;  // and resets it
+   // With Device::copies_beside two more queues, which copy while the first one computes, one for each direction. Work for one of the three: starts when all of
+   // `after` are signalled, signals `then`; c may be none; a semaphore is waited for once each time it is signalled
+   enum Lane { kCompute, kIn, kOut };
+-  void send(Lane lane, VkCommandBuffer c, const std::vector<VkSemaphore>& after, VkSemaphore then, VkFence done);
++  void send(Lane lane, VkCommandBuffer c, const std::vector<VkSemaphore>& after, VkSemaphore then, VkFence done, const void* next = nullptr);
+   VkSemaphore semaphore();
+   VkCommandBuffer copying(const Buf& from, const Buf& to, size_t bytes);  // for the lanes kIn and kOut, to be sent again and again
+ #ifdef __ANDROID__
+diff --git a/src/rife.cpp b/src/rife.cpp
+index 80dac90..2782f3f 100644
+--- a/src/rife.cpp
++++ b/src/rife.cpp
+@@ -174,6 +174,13 @@ struct rife {
+     return engine_;
+   }
+   // Nothing more is prepared. Whether the destructor has to wait
++#ifdef RIFE_WIN32_INTEROP
++  int luid(uint8_t* out) const {
++    if (!out || !device_ || device_->luid.size() != 8) return 0;
++    std::memcpy(out, device_->luid.data(), 8);
++    return 1;
++  }
++#endif
+   bool stop() { return engine()->stop() || state_ == kReplacing; }
+
+  private:
+@@ -442,10 +449,27 @@ void rife_release(rife* r, uint64_t id) {
+   if (r) r->engine()->release(id);
+ }
+
++#ifdef RIFE_WIN32_INTEROP
++int rife_get_device_luid(const rife* r, uint8_t out[8]) { return r && r->luid(out); }
++
++rife_memory* rife_import_d3d11_v1(rife* r, const rife_memory_info* info, int sync, const uint8_t luid[8]) {
++  return guarded(
++      [&] {
++        uint8_t actual[8];
++        require(r && info && luid && r->luid(actual) && !std::memcmp(actual, luid, 8), "D3D11 adapter mismatch");
++        require(info->kind == RIFE_HANDLE_D3D11_TEXTURE_NT, "expected a D3D11 NT texture");
++        require((sync == RIFE_SYNC_D3D11_FENCE_NT && info->fence) || (sync == RIFE_SYNC_KEYED_MUTEX && !info->fence), "invalid D3D11 sync");
++        return r->engine()->import(*info);
++      },
++      static_cast<rife_memory*>(nullptr));
++}
++#endif
++
+ rife_memory* rife_import_memory(rife* r, const rife_memory_info* info) {
+   return guarded(
+       [&] {
+         require(r && info, "an argument is NULL");
++        require(info->kind != RIFE_HANDLE_D3D11_TEXTURE_NT, "use rife_import_d3d11_v1");
+         return r->engine()->import(*info);
+       },
+       static_cast<rife_memory*>(nullptr));

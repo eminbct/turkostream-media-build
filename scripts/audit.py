@@ -30,12 +30,13 @@ require(not any(re.search("cuda|nvcuvid|nvencode|nvdec|nvenc|fdk|nonfree|^rife",
 api = """rife_open rife_close rife_interpolate rife_pass rife_compare rife_compare_on_gpu
 rife_find_level rife_level_name rife_pick_level rife_level_milliseconds rife_set_gap
 rife_error rife_error_code rife_best_gpu rife_describe_gpu""".split()
+interop_api = ["rife_gpu_of_adapter", "rife_get_device_luid", "rife_import_d3d11_v1", "rife_free_memory"]
 if dll.name == "rife.dll":
     system = {"kernel32.dll", "advapi32.dll", "user32.dll", "ole32.dll", "shell32.dll",
               "bcrypt.dll", "ntdll.dll", "ws2_32.dll", "gdi32.dll", "shlwapi.dll"}
     require(all(i in system or i.startswith("api-ms-win-") for i in imports), "system imports only")
     require("vulkan-1.dll".encode("utf-16le") in data, "dynamic Vulkan loader")
-    for symbol in api:
+    for symbol in api + (interop_api if sys.argv[2] == "true" else []):
         require(symbol in exports, symbol)
 else:
     for symbol in ("mpv_create", "mpv_initialize", "mpv_command", "mpv_terminate_destroy"):

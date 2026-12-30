@@ -1,0 +1,35 @@
+# Win32 RIFE integration
+
+Use the revisions from [sources.lock.json](../../sources.lock.json).
+Apply the RIFE patch to playeriv65/rife.cpp at
+`8361a3e993887fbc9e2c7da84fc1bd92327c6de3` (Apache-2.0).
+mpv-player/mpv at `79b60256433fa170eef34523b9eab89fa81b2802`
+(GPL-2.0-or-later build) first needs the decoder and filter patches shipped in
+that RIFE checkout. The Android backend is not a prerequisite.
+
+```sh
+# Start with clean, pinned source trees. Use absolute paths for these variables.
+git -C "$RIFE" apply --check "$PATCHES/rife-win32-shared.patch"
+git -C "$RIFE" apply "$PATCHES/rife-win32-shared.patch"
+git -C "$MPV" apply "$RIFE"/players/mpv/patches/0001-*.patch "$RIFE"/players/mpv/patches/0002-*.patch
+git -C "$MPV" apply --check "$PATCHES/mpv-vf-rife-d3d11.patch"
+git -C "$MPV" apply "$PATCHES/mpv-vf-rife-d3d11.patch"
+cp "$RIFE/include/rife.h" "$MPV/video/filter/rife.h"
+```
+
+Build the Vulkan DLL and enable mpv's RIFE filter. The Windows loader accepts
+the executable's `media/rife/rife.dll` only. Coordinate any separate loader or
+cadence patches against this series before packaging. The filter uses the
+existing adapter selector and checks the network LUID, including cached
+networks. The new NT import export takes borrowed handles. Existing structure
+sizes are unchanged.
+
+The mpv path uses 16 single-slice SRV/UAV slots on the decoder device. It
+copies the selected decoder slice on the GPU. A lease covers all image refs
+including those held by the VO. Each slot has its own timeline, so jobs can
+finish out of order. The final queue signal follows any RIFE retry. Keyed mutex
+is a second API option for callers that release and reclaim key 1. The mpv pool
+uses fences and falls back to planar memory if sharing is unavailable.
+`share-memory=no` disables the pool. Explicit size limits also use planar
+conversion. No playback, model, HDR metadata or frame pacing result is implied
+by the [transfer probe](../../../d3d11-vk-probe/README.md).

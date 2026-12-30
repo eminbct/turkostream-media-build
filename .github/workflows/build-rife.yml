@@ -1,5 +1,12 @@
 name: Windows x64 rife
-on: workflow_dispatch
+on:
+  workflow_dispatch:
+    inputs:
+      apply_d3d11_interop:
+        description: Add Win32 NT texture and synchronization APIs
+        required: true
+        type: boolean
+        default: true
 permissions:
   contents: read
 jobs:
@@ -13,6 +20,12 @@ jobs:
         with:
           persist-credentials: false
       - run: bash scripts/fetch.sh rife_cpp
+      - name: Apply pinned Win32 interop
+        if: inputs.apply_d3d11_interop
+        run: |
+          cd rife_cpp
+          git apply --check ../patches/win32-interop/rife-win32-shared.patch
+          git apply --index ../patches/win32-interop/rife-win32-shared.patch
       - name: Restrict Windows runtime loading to the Vulkan system driver
         run: |
           cd rife_cpp
@@ -29,9 +42,12 @@ jobs:
           python -m pip install pefile==2024.8.26
           mkdir dist
           cp build/Release/rife.dll rife_cpp/{LICENSE,NOTICE,include/rife.h} windows-loader.diff sources.lock.json dist/
-          python scripts/audit.py dist/rife.dll
+          if [[ "${{ inputs.apply_d3d11_interop }}" == true ]]; then
+            cp patches/win32-interop/rife-win32-shared.patch dist/
+          fi
+          python scripts/audit.py dist/rife.dll "${{ inputs.apply_d3d11_interop }}"
       - uses: actions/upload-artifact@v7
         with:
-          name: rife-windows-x64
+          name: rife-windows-x64${{ inputs.apply_d3d11_interop && '-d3d11' || '' }}
           path: dist/
           if-no-files-found: error
