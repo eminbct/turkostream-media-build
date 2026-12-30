@@ -12,14 +12,15 @@ that RIFE checkout. The Android backend is not a prerequisite.
 git -C "$RIFE" apply --check "$PATCHES/rife-win32-shared.patch"
 git -C "$RIFE" apply "$PATCHES/rife-win32-shared.patch"
 git -C "$MPV" apply "$RIFE"/players/mpv/patches/0001-*.patch "$RIFE"/players/mpv/patches/0002-*.patch
+git -C "$MPV" apply "$PATCHES/../mpv/0003-turkostream-vf-rife.patch"
 git -C "$MPV" apply --check "$PATCHES/mpv-vf-rife-d3d11.patch"
 git -C "$MPV" apply "$PATCHES/mpv-vf-rife-d3d11.patch"
 cp "$RIFE/include/rife.h" "$MPV/video/filter/rife.h"
 ```
 
 Build the Vulkan DLL and enable mpv's RIFE filter. The Windows loader accepts
-the executable's `media/rife/rife.dll` only. Coordinate any separate loader or
-cadence patches against this series before packaging. The filter uses the
+the executable's `media/rife/rife.dll` only. The D3D11 patch follows 0003 and
+keeps its midpoint cadence and configurable cut threshold. The filter uses the
 existing adapter selector and checks the network LUID, including cached
 networks. The new NT import export takes borrowed handles. Existing structure
 sizes are unchanged.
@@ -31,5 +32,6 @@ finish out of order. The final queue signal follows any RIFE retry. Keyed mutex
 is a second API option for callers that release and reclaim key 1. The mpv pool
 uses fences and falls back to planar memory if sharing is unavailable.
 `share-memory=no` disables the pool. Explicit size limits also use planar
-conversion. No playback, model, HDR metadata or frame pacing result is implied
-by the [transfer probe](../../../d3d11-vk-probe/README.md).
+conversion. The `hw-shared` metadata flag reports successful shared output
+while working and switches to `no` on fallback. The transfer probe alone
+does not verify playback, model, HDR metadata or frame pacing.

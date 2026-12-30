@@ -41,15 +41,11 @@ if dll.name == "rife.dll":
     for symbol in api + (interop_api if sys.argv[2] == "true" else []):
         require(symbol in exports, symbol)
 else:
-    for kind in ("IMPORT", "DELAY_IMPORT"):
-        for entry in getattr(pe, "DIRECTORY_ENTRY_" + kind, []):
-            if entry.dll.lower() == b"vulkan-1.dll":
-                print("Unexpected Vulkan symbols:", [s.name for s in entry.imports])
-    system = set("""advapi32 avicap32 avrt bcrypt bcryptprimitives crypt32 d2d1 d3d11
+    system = {name + ".dll" for name in """advapi32 avicap32 avrt bcrypt bcryptprimitives crypt32 d2d1 d3d11
         dwmapi dwrite dxgi gdi32 imm32 iphlpapi kernel32 ntdll ole32 oleaut32 opengl32
         secur32 setupapi shcore shell32 shlwapi user32 userenv uxtheme version winmm
-        wldap32 ws2_32""".split())
-    require(all(i in {name + ".dll" for name in system} or i.startswith("api-ms-win-")
+        wldap32 ws2_32""".split()}
+    require(all(i in system or i.startswith("api-ms-win-")
                 for i in imports), "system imports only, no Vulkan loader dependency")
     for symbol in ("mpv_create", "mpv_initialize", "mpv_command", "mpv_terminate_destroy"):
         require(symbol in exports, symbol)
@@ -66,7 +62,7 @@ else:
                 "--disable-cuda", "--disable-cuvid", "--disable-nvdec", "--disable-nvenc",
                 "--disable-libfdk-aac"):
         require(key.encode() in config, "libavcodec.a " + key)
-    require(not re.search(rb"--enable-(?:nonfree|cuda|cuvid|nvdec|nvenc|libfdk-aac)", config + data),
+    require(not re.search(rb"--enable-(?:nonfree|cuda|cuvid|nvdec|nvenc|ffnvcodec|libfdk-aac)", config + data),
             "FFmpeg configuration")
     patched = sys.argv[2] == "true"
     for symbol in ("mpv_rife_drop", "mpv_rife_rest"):

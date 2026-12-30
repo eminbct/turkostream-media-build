@@ -46,7 +46,7 @@ jobs:
         with:
           path: shinchiro_mpv_winbuild_cmake/clang_root
           key: sdk-v1-${{ hashFiles('sources.lock.json', 'scripts/recipe.py', 'scripts/build.sh') }}
-          restore-keys: sdk-v1-0ee02380b818be0af50b5c9b8c01aa3229b1e19eb024b7d9922e61b8a66d88e6
+          restore-keys: sdk-v1-fcb9b44dbe5f3d65993d76b999254810b2a468592b64d1b03bebce6731d3a9e6
       - uses: actions/cache/restore@v6
         if: steps.sdk.outputs.cache-matched-key == ''
         with:
@@ -54,8 +54,8 @@ jobs:
             shinchiro_mpv_winbuild_cmake/clang_root
             shinchiro_mpv_winbuild_cmake/build64
             shinchiro_mpv_winbuild_cmake/src_packages
-          key: progress-${{ hashFiles('sources.lock.json') }}-${{ github.run_id }}
-          restore-keys: progress-${{ hashFiles('sources.lock.json') }}-
+          key: progress-${{ hashFiles('sources.lock.json', 'scripts/recipe.py', 'scripts/build.sh') }}-${{ github.run_id }}
+          restore-keys: progress-${{ hashFiles('sources.lock.json', 'scripts/recipe.py', 'scripts/build.sh') }}-
       - name: Build and audit
         run: bash scripts/build.sh
       - name: Check pairwise cadence and metadata
@@ -73,7 +73,7 @@ jobs:
             shinchiro_mpv_winbuild_cmake/clang_root
             shinchiro_mpv_winbuild_cmake/build64
             shinchiro_mpv_winbuild_cmake/src_packages
-          key: progress-${{ hashFiles('sources.lock.json') }}-${{ github.run_id }}
+          key: progress-${{ hashFiles('sources.lock.json', 'scripts/recipe.py', 'scripts/build.sh') }}-${{ github.run_id }}
       - name: Summarize failed build
         if: failure()
         run: |
@@ -86,3 +86,18 @@ jobs:
           name: libmpv-windows-x64-${{ inputs.apply_d3d11_interop && 'rife-d3d11' || inputs.apply_rife_patches && 'rife' || 'baseline' }}
           path: dist/
           if-no-files-found: error
+  options:
+    if: inputs.apply_d3d11_interop
+    needs: mpv
+    runs-on: windows-2025
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v5
+        with:
+          name: libmpv-windows-x64-rife-d3d11
+          path: dist
+      - name: Parse the native filter contract without playback
+        run: python scripts/test-options.py dist/libmpv-2.dll
