@@ -40,12 +40,20 @@ if dll.name == "rife.dll":
 else:
     for symbol in ("mpv_create", "mpv_initialize", "mpv_command", "mpv_terminate_destroy"):
         require(symbol in exports, symbol)
-    for key in ("motion-algo", "gpu-next", "--enable-libplacebo", "--enable-openssl",
+    for key in ("motion-algo", "gpu-next"):
+        require(key.encode() in data, key)
+    # LLD can discard the unused avcodec_configuration function. Inspect the
+    # actual static archive and require linkage in the final mpv map.
+    archive = Path("shinchiro_mpv_winbuild_cmake/clang_root/x86_64-w64-mingw32/lib/libavcodec.a")
+    link_map = Path("shinchiro_mpv_winbuild_cmake/build64/packages/mpv-prefix/src/mpv-build/mpv-link.map")
+    require("avcodec_send_packet" in link_map.read_text(errors="replace"), "FFmpeg linked")
+    config = archive.read_bytes()
+    for key in ("--enable-libplacebo", "--enable-openssl",
                 "--enable-gpl", "--enable-version3", "--disable-nonfree", "--disable-ffnvcodec",
                 "--disable-cuda", "--disable-cuvid", "--disable-nvdec", "--disable-nvenc",
                 "--disable-libfdk-aac"):
-        require(key.encode() in data, key)
-    require(not re.search(rb"--enable-(?:nonfree|cuda|cuvid|nvdec|nvenc|libfdk-aac)", data),
+        require(key.encode() in config, "libavcodec.a " + key)
+    require(not re.search(rb"--enable-(?:nonfree|cuda|cuvid|nvdec|nvenc|libfdk-aac)", config + data),
             "FFmpeg configuration")
     patched = sys.argv[2] == "true"
     for symbol in ("mpv_rife_drop", "mpv_rife_rest"):

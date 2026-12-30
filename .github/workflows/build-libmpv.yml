@@ -37,8 +37,6 @@ jobs:
         with:
           path: shinchiro_mpv_winbuild_cmake/clang_root
           key: sdk-v1-${{ hashFiles('sources.lock.json', 'scripts/recipe.py', 'scripts/build.sh') }}
-          # Same SDK before adding the mpv-only avcodec_configuration link flag.
-          restore-keys: sdk-v1-9038e9578254913bf6e68db31ec4b4fef8e5fba8037dfa4679ef0c5d3cfd4f36
       - uses: actions/cache/restore@v6
         if: steps.sdk.outputs.cache-matched-key == ''
         with:
@@ -70,6 +68,7 @@ jobs:
         if: failure()
         run: |
           test -d shinchiro_mpv_winbuild_cmake/build64 || exit 0
+          grep -E 'avcodec_configuration|avcodec_send_packet|mpv_rife_drop|vf_rife|dovi_parse_unspec62' shinchiro_mpv_winbuild_cmake/build64/packages/mpv-prefix/src/mpv-build/mpv-link.map | tail -15 || true
           find shinchiro_mpv_winbuild_cmake/build64 -path '*-stamp/*.log' -size +0 -print0 | xargs -0 -r grep -iE 'fatal|error:|FAILED:|undefined symbol' | tail -35 || true
           find shinchiro_mpv_winbuild_cmake/build64 -name '*.log' -size +0 -printf '%T@ %p\n' | sort -nr | sed -n '1,10p' | cut -d' ' -f2- | xargs -r tail -n 18
       - uses: actions/upload-artifact@v7
