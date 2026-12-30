@@ -44,6 +44,11 @@ if [[ ! -f "$prefix/.installed" ]]; then
     sed -i "s|^prefix=.*|prefix=$sys|" "$sys/lib/pkgconfig/dovi.pc"
     touch "$prefix/.installed"
 elif [[ -f "$prefix/.ready" ]]; then
+    # Upgrade the old SDK once: retain FFmpeg, rebuild only libplacebo and
+    # its two source-only dependencies without the Vulkan loader import.
+    if [[ ! -f "$prefix/.no-vk-link" ]]; then
+        sed -i '/^    DEPENDS$/,/^    GIT_REPOSITORY/{ /^    GIT_REPOSITORY/!{ /^    DEPENDS$/!{ /^        glad$/!{ /^        fast_float$/!d; }; }; }; }' "$win/packages/libplacebo.cmake"
+    fi
     # Installed libraries from the same pinned recipe and runner path.
     sed -i '/^    DEPENDS$/,/^    GIT_REPOSITORY/{ /^    GIT_REPOSITORY/!d; }' "$win/packages/mpv.cmake"
 fi
@@ -57,6 +62,11 @@ extra_option="-DMINGW_INSTALL_PREFIX=$sys -DCLANG_PACKAGES_LTO=OFF -DCLANG_FLAGS
 build 64 x86_64 ''
 "$build/exec" "$arch-gcc" --version
 "$prefix/bin/ld.lld" --version
+if [[ -f "$prefix/.ready" && ! -f "$prefix/.no-vk-link" ]]; then
+    rm -f "$prefix/.ready"
+    ninja -C "$build" -j2 libplacebo
+    touch "$prefix/.ready"
+fi
 ninja -C "$build" mpv-download
 if [[ -e "$src/mpv/video/filter/rife.h" ]]; then
     git -C "$src/mpv" restore --worktree .
@@ -85,7 +95,7 @@ if [[ ! -f "$prefix/.ready" ]]; then
 fi
 # Save the library SDK independently of the final DLL link and audit.
 ninja -C "$build" -j2 -k0 packages/mpv-prefix/src/mpv-stamp/mpv-configure
-touch "$prefix/.ready"
+touch "$prefix/.ready" "$prefix/.no-vk-link"
 ninja -C "$build" -j2 mpv
 cd "$root"
 mkdir dist

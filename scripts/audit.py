@@ -41,6 +41,10 @@ if dll.name == "rife.dll":
     for symbol in api + (interop_api if sys.argv[2] == "true" else []):
         require(symbol in exports, symbol)
 else:
+    for kind in ("IMPORT", "DELAY_IMPORT"):
+        for entry in getattr(pe, "DIRECTORY_ENTRY_" + kind, []):
+            if entry.dll.lower() == b"vulkan-1.dll":
+                print("Unexpected Vulkan symbols:", [s.name for s in entry.imports])
     system = set("""advapi32 avicap32 avrt bcrypt bcryptprimitives crypt32 d2d1 d3d11
         dwmapi dwrite dxgi gdi32 imm32 iphlpapi kernel32 ntdll ole32 oleaut32 opengl32
         secur32 setupapi shcore shell32 shlwapi user32 userenv uxtheme version winmm

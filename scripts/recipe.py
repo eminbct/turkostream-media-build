@@ -36,7 +36,7 @@ for name, rev in pins.items():
         assert not re.search("--enable-(nonfree|cuda|cuvid|nvdec|nvenc|libfdk-aac|ffnvcodec)", recipe)
         assert "--disable-nonfree" in recipe and "--enable-version3" in recipe
     elif name == "libplacebo":
-        recipe = recipe.replace("-Dd3d11=enabled", "-Dd3d11=enabled -Dlibdovi=enabled")
+        recipe = recipe.replace("-Dd3d11=enabled", "-Dd3d11=enabled -Dlibdovi=enabled -Dvk-proc-addr=disabled")
     else:
         # subrandr uses a separate Rust build. Keep libass and avoid that build.
         recipe = recipe.replace("        subrandr\n", "").replace("-Dsubrandr=enabled", "-Dsubrandr=disabled")
