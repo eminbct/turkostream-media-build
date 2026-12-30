@@ -2,6 +2,7 @@
 set -euo pipefail
 for name in "$@"; do
   read -r url rev < <(python -c 'import json,sys; s=json.load(open("sources.lock.json"))["sources"][sys.argv[1]]; print(s["repo"],s["commit"])' "$name")
+  rev=${rev%$'\r'}
   [[ "$rev" =~ ^[0-9a-f]{40}$ ]]
   git init -q "$name"
   git -C "$name" -c core.autocrlf=false fetch --quiet --depth=1 "$url" "$rev"
