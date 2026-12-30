@@ -1,0 +1,221 @@
+diff --git a/video/filter/vf_rife.c b/video/filter/vf_rife.c
+index 0c269f8..3a8425c 100644
+--- a/video/filter/vf_rife.c
++++ b/video/filter/vf_rife.c
+@@ -30,6 +30,10 @@
+ // The first time the driver compiles the network, for seconds, on phones longer.
+ // The frames of the video go on as they are until that is done.
+ 
++#ifdef _WIN32
++#include <windows.h>
++#endif
++
+ #include <float.h>
+ #include <math.h>
+ #include <stdlib.h>
+@@ -51,7 +55,6 @@
+ #include "rife_frames.h"
+ 
+ #define CUT 0.8      // rife_change.cut above it: another scene
+-#define SAME 1.0     // rife_change.brightest below it: the same picture
+ #define GAP 0.5      // seconds without a frame: not a motion
+ #define CREDIT 100   // ms: a rest of the GPU makes up for no longer work later
+ #define WORTH 1.08   // times as many frames as before: less is not worth it
+@@ -71,6 +74,8 @@ struct opts {
+     char *cache;
+     int gpu; // of rife_options, or ANY_GPU
+     double fps;
++    int factor;
++    double same;
+     double display;
+     char *level; // for rife_find_level
+     int network_lines;
+@@ -181,7 +186,7 @@ struct priv {
+     // of the last seconds, for the user
+     double ms[WINDOW], frame_ms[WINDOW];
+     int num_ms, at_ms, num_frame_ms, at_frame_ms;
+-    int64_t made, passed, left_out;
++    int64_t made, passed, left_out, duplicates;
+     char level[16];               // in use
+     const rife_gpu *device;       // that computes, NULL before there is a network
+     double source_fps, output_fps, interval_ms;
+@@ -241,7 +246,7 @@ static void choose_rate(struct priv *p, double source)
+     double display = p->display, speed = p->speed;
+     p->new_rate = false;
+     mp_mutex_unlock(&p->lock);
+-    if (!(display > 0)) {
++    if (!p->opts->factor && !(display > 0)) {
+         struct mp_stream_info *info = mp_filter_find_stream_info(p->f);
+         if (info && info->get_display_fps)
+             display = info->get_display_fps(info);
+@@ -251,6 +256,9 @@ static void choose_rate(struct priv *p, double source)
+         rate = ntsc_rate(rate, source);
+     rate /= speed;
+     double fps = rate > source * WORTH ? rate : 0;
++    // In pair mode fps describes the stream only. Never clock it from the display.
++    if (p->opts->factor)
++        fps = isfinite(source) && source > 0 ? 2 * source : 0;
+     if (fps != p->fps) {
+         MP_VERBOSE(p, "%.3f frames per second to %.3f\n", source, fps ? fps : source);
+         p->fps = fps;
+@@ -809,7 +817,7 @@ static bool moves(struct priv *p, const rife_frame *a, const rife_frame *b, bool
+     p->spent += mp_time_ns() - start;
+     if (!ok)
+         fail(p, p->lib.error());
+-    *res = ok && c.cut <= CUT && c.brightest >= SAME;
++    *res = ok && c.cut <= CUT && c.brightest > 0 && c.brightest >= p->opts->same;
+     return ok;
+ }
+ 
+@@ -833,12 +841,55 @@ static int pick_level(struct priv *p, double length, bool *stays)
+     double speed = p->speed, gap = p->wanted_gap;
+     rife_wish wish = p->lib.find_level(p->r, p->wanted);
+     mp_mutex_unlock(&p->lock);
++    if (p->opts->factor)
++        wish.stays = 1; // only the host Governor changes quality
+     *stays = wish.stays;
++    if (p->opts->factor)
++        return p->lib.pick_level(p->r, 0, wish);
+     double step = 1 / p->fps;
+     double ms = 1e3 * p->opts->share * step / speed / share_of_new(length, step);
+     return p->lib.pick_level(p->r, ms / (1 + gap), wish);
+ }
+ 
++// A was already queued. Insert exactly one midpoint before B, even on a cut.
++// Do not snap VFR timestamps to a nominal beat or spend grid-mode credits.
++static bool midpoint(struct priv *p, int generation, struct source *b)
++{
++    struct source *a = &p->last;
++    double length = b->pts - a->pts;
++    if (!a->img || a->pts == MP_NOPTS_VALUE || b->pts == MP_NOPTS_VALUE ||
++        !isfinite(length) || length <= 0 || stale(p, generation))
++        return true;
++    double pts = a->pts + length * 0.5;
++    if (!(pts > a->pts && pts < b->pts))
++        return true;
++
++    p->spent = 0;
++    bool motion = false, stays;
++    rife_frame fa = frame_of(p, a), fb = frame_of(p, b);
++    if (length < GAP && !moves(p, &fa, &fb, &motion))
++        return false;
++    int level = motion ? pick_level(p, length, &stays) : -1;
++    p->shown = NULL; // allow put_source to repeat A with a distinct PTS
++    if (level < 0) {
++        mp_mutex_lock(&p->lock);
++        p->duplicates++;
++        p->left_out += motion;
++        mp_mutex_unlock(&p->lock);
++        return put_source(p, generation, a, pts);
++    }
++    struct job *j = new_job(p, a, b);
++    if (!j)
++        return false;
++    j->t = 0.5f;
++    j->level = level;
++    if (!put_job(p, generation, j, pts))
++        return false;
++    if (!p->num_threads)
++        note_source_frame(p, length);
++    return true;
++}
++
+ // The output frames from the last source frame on up to b
+ static bool advance(struct priv *p, int generation, struct source *b)
+ {
+@@ -952,7 +1003,7 @@ static bool starts(struct priv *p, const struct source *b)
+ static bool put_unchanged(struct priv *p, int generation, struct mp_image *img)
+ {
+     // The last frame waited for this one to have others in between
+-    if (p->last.img)
++    if (p->last.img && !p->opts->factor)
+         put_source(p, generation, &p->last, p->last.pts);
+     mp_image_unrefp(&p->last.img);
+     p->shown = NULL;
+@@ -983,7 +1034,7 @@ static bool take(struct priv *p, int generation, struct mp_frame frame)
+ {
+     if (frame.type == MP_FRAME_EOF) {
+         bool ok = true;
+-        if (p->last.img && p->fps) // no motion towards a frame that is not there
++        if (p->last.img && p->fps && !p->opts->factor) // no motion towards a frame that is not there
+             ok = put_source(p, generation, &p->last,
+                             MPMAX(p->last.pts, p->origin + p->next / p->fps));
+         mp_image_unrefp(&p->last.img);
+@@ -1003,8 +1054,9 @@ static bool take(struct priv *p, int generation, struct mp_frame frame)
+         mp_mutex_unlock(&p->lock);
+         choose_rate(p, source);
+     }
+-    if (off || !p->fps || still_opening(p, source)) {
+-        set_state(p, off ? OFF : !p->fps ? ENOUGH : OPENING);
++    bool enough = !p->fps && !p->opts->factor;
++    if (off || enough || still_opening(p, source)) {
++        set_state(p, off ? OFF : enough ? ENOUGH : OPENING);
+         return put_unchanged(p, generation, img);
+     }
+     img = p->frames.fns->import(&p->frames, img);
+@@ -1020,9 +1072,11 @@ static bool take(struct priv *p, int generation, struct mp_frame frame)
+     }
+     set_state(p, WORKING);
+ 
+-    struct source b = {img, evened(p, img), ++p->ids};
++    struct source b = {img, p->opts->factor ? img->pts : evened(p, img), ++p->ids};
+     bool ok = true;
+-    if (!starts(p, &b)) {
++    if (p->opts->factor) {
++        ok = midpoint(p, generation, &b) && put_source(p, generation, &b, b.pts);
++    } else if (!starts(p, &b)) {
+         ok = advance(p, generation, &b);
+     } else {
+         p->origin = b.pts;
+@@ -1240,6 +1294,7 @@ static struct mp_tags *metadata(struct priv *p)
+     mean = sort_times(ms, p->num_frame_ms);
+     NUMBER("frame-mean-ms", "%.2f", mean);
+     NUMBER("frame-p95-ms", "%.2f", at_share(ms, p->num_frame_ms, 0.95));
++    NUMBER("duplicates", "%lld", (long long)p->duplicates);
+     NUMBER("made", "%lld", (long long)p->made);
+     NUMBER("passed", "%lld", (long long)p->passed);
+     NUMBER("left-out", "%lld", (long long)p->left_out);
+@@ -1294,11 +1349,34 @@ static const struct mp_filter_info vf_rife_filter = {
+ 
+ static bool load_library(struct priv *p)
+ {
++#ifdef _WIN32
++    // The host verifies the DLL digest before configuring the filter.
++    // Reject relative, drive-relative, UNC, device and alternate stream paths.
++    const wchar_t *file = mp_from_utf8(p, p->opts->library);
++    const wchar_t suffix[] = L"\\media\\rife\\rife.dll";
++    wchar_t *full = talloc_array(p, wchar_t, MP_PATH_MAX);
++    if (!file || !((file[0] >= L'A' && file[0] <= L'Z') ||
++                   (file[0] >= L'a' && file[0] <= L'z')) ||
++        file[1] != L':' || (file[2] != L'\\' && file[2] != L'/') ||
++        wcschr(file + 2, L':'))
++        return false;
++    DWORD n = GetFullPathNameW(file, MP_PATH_MAX, full, NULL);
++    if (n >= MP_PATH_MAX || n < wcslen(suffix) ||
++        _wcsicmp(full + n - wcslen(suffix), suffix))
++        return false;
++    void *h = LoadLibraryExW(full, NULL, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR |
++                                        LOAD_LIBRARY_SEARCH_SYSTEM32);
++    if (!h) {
++        MP_ERR(p, "Could not load rife.dll (Windows error %lu)\n", GetLastError());
++        return false;
++    }
++#else
+     void *h = dlopen(p->opts->library, RTLD_NOW | RTLD_LOCAL);
+     if (!h) {
+         MP_ERR(p, "%s\n", dlerror());
+         return false;
+     }
++#endif
+     struct rife_lib l;
+ #define LOAD(field, name) \
+     if (!(l.field = (void *)dlsym(h, name))) { \
+@@ -1420,6 +1498,8 @@ static const m_option_t vf_opts_fields[] = {
+     {"model", OPT_STRING(model), .flags = M_OPT_FILE},
+     {"cache", OPT_STRING(cache), .flags = M_OPT_FILE},
+     {"gpu", OPT_CHOICE(gpu, {"auto", ANY_GPU}), M_RANGE(RIFE_PROCESSOR, 99)},
++    {"factor", OPT_CHOICE(factor, {"off", 0}, {"2", 2})},
++    {"same", OPT_DOUBLE(same), M_RANGE(0, 255)},
+     {"fps", OPT_DOUBLE(fps), M_RANGE(0, 1000)},
+     {"display", OPT_DOUBLE(display), M_RANGE(0, 1000)},
+     {"level", OPT_STRING(level)},

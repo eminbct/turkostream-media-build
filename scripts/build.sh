@@ -40,7 +40,7 @@ echo '}' >> configure.sh
 source configure.sh
 gitdir=$win buildroot=$win clang_root=$prefix srcdir=$src compiler=clang
 extra_option="-DMINGW_INSTALL_PREFIX=$sys -DCLANG_PACKAGES_LTO=OFF -DCLANG_FLAGS=-static -DENABLE_CCACHE=OFF"
-build 64 x86_64
+build 64 x86_64 ''
 "$build/exec" "$arch-gcc" --version
 "$prefix/bin/ld.lld" --version
 ninja -C "$build" mpv-download
