@@ -38,6 +38,9 @@ jobs:
           key: sdk-v1-${{ hashFiles('sources.lock.json', 'scripts/recipe.py', 'scripts/build.sh') }}
       - name: Build and audit
         run: bash scripts/build.sh
+      - name: Check pairwise cadence and metadata
+        if: inputs.apply_rife_patches
+        run: python scripts/test-cadence.py shinchiro_mpv_winbuild_cmake/src_packages/mpv/video/filter/vf_rife.c
       - name: Summarize failed build
         if: failure()
         run: |

@@ -45,8 +45,15 @@ else:
     require(not re.search(rb"--enable-(?:nonfree|cuda|cuvid|nvdec|nvenc|libfdk-aac)", data),
             "FFmpeg configuration")
     patched = sys.argv[2] == "true"
+    for symbol in ("mpv_rife_drop", "mpv_rife_rest"):
+        require((symbol in exports) == patched, f"{symbol} exported={patched}")
     for key in api + ["frame-p95-ms", "left-out"]:
         require((key.encode() in data) == patched, f"vf_rife {key} present={patched}")
+    if patched:
+        for key in ("state", "error", "made", "level", "duplicates", "factor", "same"):
+            require(key.encode() + b"\0" in data, "vf_rife " + key)
+    require("dovi_parse_unspec62_nalu" in dll.with_name("libdovi.txt").read_text(),
+            "static libdovi parser linked")
 digest = hashlib.sha256(data).hexdigest() + "  " + dll.name
 dll.with_name("audit.txt").write_text("\n".join(report) + "\n")
 dll.with_name("SHA256SUMS.txt").write_text(digest + "\n")
