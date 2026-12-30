@@ -25,7 +25,7 @@ jobs:
         run: |
           pacman-key --init
           pacman-key --populate archlinux
-          pacman -Syu --noconfirm --needed git ninja cmake meson clang lld libc++ unzip ragel yasm nasm gperf python-cairo curl wget mimalloc ccache python-pip 7zip shaderc python-mako python-jsonschema
+          pacman -Syu --noconfirm --needed git ninja cmake meson clang lld libc++ unzip ragel yasm nasm gperf python-cairo curl wget mimalloc ccache python-pip 7zip shaderc python-jinja python-mako python-jsonschema
           python -m pip install --break-system-packages pefile==2024.8.26
       - uses: actions/checkout@v7
         with:
@@ -46,15 +46,6 @@ jobs:
             shinchiro_mpv_winbuild_cmake/src_packages
           key: progress-${{ hashFiles('sources.lock.json') }}-${{ github.run_id }}
           restore-keys: progress-${{ hashFiles('sources.lock.json') }}-
-      - name: Inspect cached failure and completed dependencies
-        run: |
-          cd shinchiro_mpv_winbuild_cmake
-          if test -d build64; then
-            tail -n 22 build64/packages/libplacebo-prefix/src/libplacebo-stamp/libplacebo-build-*.log || true
-            find build64/packages -name '*-done' -printf '%f '
-            ls -l build64/packages/{libplacebo,ffmpeg,libdvdnav}-prefix/src/*-stamp | tail -60
-            exit 1
-          fi
       - name: Build and audit
         run: bash scripts/build.sh
       - name: Check pairwise cadence and metadata
@@ -77,7 +68,7 @@ jobs:
         if: failure()
         run: |
           test -d shinchiro_mpv_winbuild_cmake/build64 || exit 0
-          find shinchiro_mpv_winbuild_cmake/build64 -name '*-err.log' -size +0 -print0 | xargs -0 -r grep -iE 'fatal|error:|not found' | tail -35 || true
+          find shinchiro_mpv_winbuild_cmake/build64 -name '*.log' -size +0 -print0 | xargs -0 -r grep -iE 'fatal|error:|FAILED:|undefined symbol|not found' | tail -35 || true
           find shinchiro_mpv_winbuild_cmake/build64 -name '*.log' -size +0 -printf '%T@ %p\n' | sort -nr | sed -n '1,10p' | cut -d' ' -f2- | xargs -r tail -n 18
       - uses: actions/upload-artifact@v7
         with:

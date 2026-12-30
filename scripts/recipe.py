@@ -42,3 +42,23 @@ for name, rev in pins.items():
 """
         assert "-Dgpl=true" in recipe
     path.write_text(recipe)
+
+# A partial CI cache includes completed install stamps and their sysroot.
+# Keep the ExternalProject definitions (source paths are queried by other
+# recipes) but do not invalidate all their Git checkouts on CMake regeneration.
+done = {p.name.removesuffix("-done") for p in
+        (packages.parent / "build64/packages").glob("*-prefix/src/*-stamp/*-done")}
+if done:
+    print("Reusing completed packages:", sorted(done))
+    for dep in ("uavs3d", "davs2", "x265"):
+        if (dep if dep != "x265" else "x265-8+10bit") in done:
+            done.add("${ffmpeg_" + dep + "}")
+    for path in packages.glob("*.cmake"):
+        recipe = path.read_text()
+        def keep_missing(match):
+            missing = [n for n in match[1].split() if n not in done]
+            return "    DEPENDS " + " ".join(missing) if missing else ""
+        revised = re.sub(r"^    DEPENDS((?:\n        [^\n ]+)+| [^\n]+)$",
+                         keep_missing, recipe, flags=re.M)
+        if revised != recipe:
+            path.write_text(revised)
