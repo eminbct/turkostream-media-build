@@ -1,0 +1,52 @@
+{
+  "schema": 1,
+  "updated": "2026-12-30",
+  "ci_repo": "eminbct/turkostream-media-build",
+  "sources": {
+    "mpv": {
+      "repo": "https://github.com/mpv-player/mpv.git",
+      "commit": "79b60256433fa170eef34523b9eab89fa81b2802",
+      "license": "GPL-2.0-or-later"
+    },
+    "ffmpeg": {
+      "repo": "https://github.com/FFmpeg/FFmpeg.git",
+      "commit": "d54a7f72202e186fa0e575fd24f6a083a4140938",
+      "license": "GPL-3.0-or-later",
+      "forbidden_flags": [
+        "--enable-nonfree",
+        "--enable-cuda",
+        "--enable-cuda-llvm",
+        "--enable-cuvid",
+        "--enable-nvdec",
+        "--enable-nvenc",
+        "--enable-libfdk-aac"
+      ]
+    },
+    "rife_cpp": {
+      "repo": "https://github.com/playeriv65/rife.cpp.git",
+      "commit": "8361a3e993887fbc9e2c7da84fc1bd92327c6de3",
+      "baseline_release_tag": "v0.2.1",
+      "baseline_release_commit": "bf43d9e4a77968c826b776215ceccae1b597eb72",
+      "license": "Apache-2.0"
+    },
+    "zhongfly_mpv_winbuild": {
+      "repo": "https://github.com/zhongfly/mpv-winbuild.git",
+      "commit": "1379aa1e4041613cf63c2b98a0bb4faddce84128"
+    },
+    "shinchiro_mpv_winbuild_cmake": {
+      "repo": "https://github.com/shinchiro/mpv-winbuild-cmake.git",
+      "commit": "75033c1e5b207aee88d0c44a5839331ba64dfb5d"
+    }
+  },
+  "models": {
+    "base_exits": {
+      "file": "rife-4.25.lite-exits.gguf",
+      "sha256": "272865839c49405985e58851e9ffaf49024c0d9509e14db5138dbd6403c9befb",
+      "license": "MIT (hzwer/Practical-RIFE) + Apache-2.0 fine-tune (playeriv65/rife.cpp)"
+    }
+  },
+  "baseline_binaries": {
+    "libmpv_2_dll_sha256": "4705373f219fee4ba67dd9b2e1478af0ea07b199bdcce26bc2fc72489b1e318a",
+    "rifecpp_vs_dll_sha256": "4f703bbefb41eec99e0245a1ecaebab6224bb692021c2fb54ddffffd80eb9bc2"
+  }
+}

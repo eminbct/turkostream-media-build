@@ -1,0 +1,53 @@
+"""Check PE32+ imports (including delayed ones), exports and feature markers."""
+import hashlib
+import re
+import sys
+from pathlib import Path
+
+import pefile
+
+dll = Path(sys.argv[1])
+data = dll.read_bytes()
+pe = pefile.PE(data=data, fast_load=True)
+pe.parse_data_directories(directories=[pefile.DIRECTORY_ENTRY["IMAGE_DIRECTORY_ENTRY_" + n]
+                                       for n in ("IMPORT", "DELAY_IMPORT", "EXPORT")])
+imports = {entry.dll.decode().lower() for kind in ("IMPORT", "DELAY_IMPORT")
+           for entry in getattr(pe, "DIRECTORY_ENTRY_" + kind, [])}
+exports = {s.name.decode() for s in pe.DIRECTORY_ENTRY_EXPORT.symbols if s.name}
+report = ["Imports: " + ", ".join(sorted(imports))]
+print(report[0])
+
+
+def require(ok, label):
+    if not ok:
+        sys.exit("Failed: " + label)
+    report.append("Passed: " + label)
+
+
+require(pe.FILE_HEADER.Machine == 0x8664 and pe.is_dll() and imports, "Windows x64 DLL")
+require(not any(re.search("cuda|nvcuvid|nvencode|nvdec|nvenc|fdk|nonfree|^rife", i)
+                for i in imports), "no CUDA, FDK, nonfree or RIFE imports")
+api = """rife_open rife_close rife_interpolate rife_pass rife_compare rife_compare_on_gpu
+rife_find_level rife_level_name rife_pick_level rife_level_milliseconds rife_set_gap
+rife_error rife_error_code rife_best_gpu rife_describe_gpu""".split()
+if dll.name == "rife.dll":
+    system = {"kernel32.dll", "advapi32.dll", "user32.dll", "ole32.dll", "shell32.dll",
+              "bcrypt.dll", "ntdll.dll", "ws2_32.dll", "gdi32.dll", "shlwapi.dll"}
+    require(all(i in system or i.startswith("api-ms-win-") for i in imports), "system imports only")
+    require("vulkan-1.dll".encode("utf-16le") in data, "dynamic Vulkan loader")
+    for symbol in api:
+        require(symbol in exports, symbol)
+else:
+    for symbol in ("mpv_create", "mpv_initialize", "mpv_command", "mpv_terminate_destroy"):
+        require(symbol in exports, symbol)
+    for key in ("motion-algo", "gpu-next", "--enable-libplacebo", "--enable-openssl"):
+        require(key.encode() in data, key)
+    require(not re.search(rb"--enable-(?:nonfree|cuda|cuvid|nvdec|nvenc|libfdk-aac)", data),
+            "FFmpeg configuration")
+    patched = sys.argv[2] == "true"
+    for key in api + ["frame-p95-ms", "left-out"]:
+        require((key.encode() in data) == patched, f"vf_rife {key} present={patched}")
+digest = hashlib.sha256(data).hexdigest() + "  " + dll.name
+dll.with_name("audit.txt").write_text("\n".join(report) + "\n")
+dll.with_name("SHA256SUMS.txt").write_text(digest + "\n")
+print(digest)

@@ -1,0 +1,37 @@
+name: Windows x64 rife
+on: workflow_dispatch
+permissions:
+  contents: read
+jobs:
+  rife:
+    runs-on: windows-2025
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - run: bash scripts/fetch.sh rife_cpp
+      - name: Restrict Windows runtime loading to the Vulkan system driver
+        run: |
+          cd rife_cpp
+          sed -i '/^Handle open_library() {$/,/^}$/c\Handle open_library() { return nullptr; }' src/engine/loaded.cpp
+          sed -i -E 's/LoadLibraryW\((L"[^"]+\.dll")\)/LoadLibraryExW(\1, nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32)/g' src/engine/vulkan/{vulkan,direct3d}.cpp
+          ! grep -F 'LoadLibraryW(' src/engine/{loaded,vulkan/vulkan,vulkan/direct3d}.cpp
+          git diff > ../windows-loader.diff
+      - name: Build standalone C API
+        run: |
+          cmake -S rife_cpp -B build -A x64 -DRIFE_CLI=OFF -DRIFE_CUDA=OFF -DRIFE_VAPOURSYNTH=OFF
+          cmake --build build --config Release --target rife --parallel 4
+      - name: Verify and package
+        run: |
+          python -m pip install pefile==2024.8.26
+          mkdir dist
+          cp build/Release/rife.dll rife_cpp/{LICENSE,NOTICE,include/rife.h} windows-loader.diff sources.lock.json dist/
+          python scripts/audit.py dist/rife.dll
+      - uses: actions/upload-artifact@v7
+        with:
+          name: rife-windows-x64
+          path: dist/
+          if-no-files-found: error
