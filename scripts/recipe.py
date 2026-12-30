@@ -8,6 +8,12 @@ packages = Path("shinchiro_mpv_winbuild_cmake/packages")
 pins = {k: sources[k]["commit"] for k in ("mpv", "ffmpeg")}
 pins["libplacebo"] = "8c3c0579afd1fdc42dddc7fc403de715e0b8da68"
 
+# libdvdnav already contains the bitfield ABI fix from the winbuild patch.
+dvd = packages / "libdvdnav.cmake"
+dvd.write_text(dvd.read_text().replace(
+    "    SOURCE_DIR", "    GIT_TAG e399e48a98b83b14d1f4356e6b48c1a8e5484765\n    SOURCE_DIR", 1
+).replace("git am --3way", "git apply --reverse --check"))
+
 for name, rev in pins.items():
     path = packages / (name + ".cmake")
     recipe = path.read_text().replace("    SOURCE_DIR", f"    GIT_TAG {rev}\n    SOURCE_DIR", 1)

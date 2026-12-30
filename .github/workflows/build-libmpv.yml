@@ -32,19 +32,43 @@ jobs:
           persist-credentials: false
       - name: Fetch pinned recipes
         run: bash scripts/fetch.sh zhongfly_mpv_winbuild shinchiro_mpv_winbuild_cmake rife_cpp
-      - uses: actions/cache@v6
+      - uses: actions/cache/restore@v6
+        id: sdk
         with:
           path: shinchiro_mpv_winbuild_cmake/clang_root
           key: sdk-v1-${{ hashFiles('sources.lock.json', 'scripts/recipe.py', 'scripts/build.sh') }}
+      - uses: actions/cache/restore@v6
+        if: steps.sdk.outputs.cache-hit != 'true'
+        with:
+          path: |
+            shinchiro_mpv_winbuild_cmake/clang_root
+            shinchiro_mpv_winbuild_cmake/build64
+            shinchiro_mpv_winbuild_cmake/src_packages
+          key: progress-${{ hashFiles('sources.lock.json') }}-${{ github.run_id }}
+          restore-keys: progress-${{ hashFiles('sources.lock.json') }}-
       - name: Build and audit
         run: bash scripts/build.sh
       - name: Check pairwise cadence and metadata
         if: inputs.apply_rife_patches
         run: python scripts/test-cadence.py shinchiro_mpv_winbuild_cmake/src_packages/mpv/video/filter/vf_rife.c
+      - uses: actions/cache/save@v6
+        if: always() && steps.sdk.outputs.cache-hit != 'true' && hashFiles('shinchiro_mpv_winbuild_cmake/clang_root/.ready') != ''
+        with:
+          path: shinchiro_mpv_winbuild_cmake/clang_root
+          key: ${{ steps.sdk.outputs.cache-primary-key }}
+      - uses: actions/cache/save@v6
+        if: failure() && hashFiles('shinchiro_mpv_winbuild_cmake/clang_root/.ready') == ''
+        with:
+          path: |
+            shinchiro_mpv_winbuild_cmake/clang_root
+            shinchiro_mpv_winbuild_cmake/build64
+            shinchiro_mpv_winbuild_cmake/src_packages
+          key: progress-${{ hashFiles('sources.lock.json') }}-${{ github.run_id }}
       - name: Summarize failed build
         if: failure()
         run: |
           test -d shinchiro_mpv_winbuild_cmake/build64 || exit 0
+          find shinchiro_mpv_winbuild_cmake/build64 -name '*-err.log' -size +0 -print0 | xargs -0 -r grep -iE 'fatal|error:|not found' | tail -35 || true
           find shinchiro_mpv_winbuild_cmake/build64 -name '*.log' -size +0 -printf '%T@ %p\n' | sort -nr | sed -n '1,10p' | cut -d' ' -f2- | xargs -r tail -n 18
       - uses: actions/upload-artifact@v7
         with:

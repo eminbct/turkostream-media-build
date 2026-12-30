@@ -16,7 +16,7 @@ python scripts/recipe.py
 
 # Reuse the pinned zhongfly configure invocation without rolling 'update',
 # packaging or toolchain rebuilds. Supply the x64 UCRT SDK separately.
-if [[ ! -f "$prefix/.ready" ]]; then
+if [[ ! -f "$prefix/.installed" ]]; then
     curl -fsSL --retry 3 https://github.com/mstorsjo/llvm-mingw/releases/download/20261215/llvm-mingw-20261215-ucrt-ubuntu-22.04-x86_64.tar.xz -o llvm.tar.xz
     echo '7f4e94c4c3a22644d55d161c15c3c0cb4aae2373a83af87e460bb8c0af7058be  llvm.tar.xz' | sha256sum -c
     mkdir -p "$prefix"
@@ -29,7 +29,8 @@ if [[ ! -f "$prefix/.ready" ]]; then
     echo '868c837340dd10e4b8c2c5071c2d3d58f204e266fcf273783cadef7b3f2e3140  dovi.zst' | sha256sum -c
     tar -xf dovi.zst --strip-components=1 -C "$sys" ucrt64/{include/libdovi,lib/libdovi.a,lib/pkgconfig/dovi.pc,share/licenses/libdovi}
     sed -i "s|^prefix=.*|prefix=$sys|" "$sys/lib/pkgconfig/dovi.pc"
-else
+    touch "$prefix/.installed"
+elif [[ -f "$prefix/.ready" ]]; then
     # Installed libraries from the same pinned recipe and runner path.
     sed -i '/^    DEPENDS$/,/^    GIT_REPOSITORY/{ /^    GIT_REPOSITORY/!d; }' "$win/packages/mpv.cmake"
 fi
@@ -44,6 +45,10 @@ build 64 x86_64 ''
 "$build/exec" "$arch-gcc" --version
 "$prefix/bin/ld.lld" --version
 ninja -C "$build" mpv-download
+if [[ -e "$src/mpv/video/filter/rife.h" ]]; then
+    git -C "$src/mpv" restore --worktree .
+    rm -f "$src/mpv/video/filter/"{rife.h,rife_frames.h,rife_frames_memory.c,vf_rife.c}
+fi
 test "$(git -C "$src/mpv" rev-parse HEAD)" = "$(python -c "import json; print(json.load(open('$root/sources.lock.json'))['sources']['mpv']['commit'])")"
 if [[ "$PATCHED" == true ]]; then
     for p in "$root"/rife_cpp/players/mpv/patches/000[12]-*.patch "$root"/patches/mpv/0003-turkostream-vf-rife.patch; do
@@ -53,9 +58,12 @@ if [[ "$PATCHED" == true ]]; then
     cp "$root/rife_cpp/include/rife.h" "$src/mpv/video/filter/"
 fi
 if [[ ! -f "$prefix/.ready" ]]; then
-    ninja -C "$build" -j2 ffmpeg
+    ninja -C "$build" -j2 -k0 ffmpeg
     test "$(git -C "$src/ffmpeg" rev-parse HEAD)" = "$(python -c "import json; print(json.load(open('$root/sources.lock.json'))['sources']['ffmpeg']['commit'])")"
 fi
+# Save the library SDK independently of the final DLL link and audit.
+ninja -C "$build" -j2 packages/mpv-prefix/src/mpv-stamp/mpv-configure
+touch "$prefix/.ready"
 ninja -C "$build" -j2 mpv
 cd "$root"
 mkdir dist
@@ -70,4 +78,3 @@ if [[ "$PATCHED" == true ]]; then
     cp rife_cpp/LICENSE dist/LICENSE.rife
 fi
 python scripts/audit.py dist/libmpv-2.dll "$PATCHED"
-touch "$prefix/.ready"
