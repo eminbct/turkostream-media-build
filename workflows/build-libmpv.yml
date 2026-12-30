@@ -1,0 +1,49 @@
+name: Windows x64 libmpv
+run-name: libmpv x64 (vf_rife=${{ inputs.apply_rife_patches }})
+on:
+  workflow_dispatch:
+    inputs:
+      apply_rife_patches:
+        description: Apply vf_rife and TurkoStream cadence patches
+        required: true
+        type: boolean
+        default: false
+permissions:
+  contents: read
+jobs:
+  mpv:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    container: ghcr.io/archlinux/archlinux:base-devel
+    defaults:
+      run:
+        shell: bash
+    env:
+      PATCHED: ${{ inputs.apply_rife_patches }}
+    steps:
+      - name: Install host tools
+        run: |
+          pacman-key --init
+          pacman-key --populate archlinux
+          pacman -Syu --noconfirm --needed git ninja cmake meson clang lld libc++ unzip ragel yasm nasm gperf python-cairo curl wget mimalloc ccache python-pip 7zip shaderc python-mako python-jsonschema
+          python -m pip install --break-system-packages pefile==2024.8.26
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Fetch pinned recipes
+        run: bash scripts/fetch.sh zhongfly_mpv_winbuild shinchiro_mpv_winbuild_cmake rife_cpp
+      - uses: actions/cache@v6
+        with:
+          path: shinchiro_mpv_winbuild_cmake/clang_root
+          key: sdk-v1-${{ hashFiles('sources.lock.json', 'scripts/recipe.py', 'scripts/build.sh') }}
+      - name: Build and audit
+        run: bash scripts/build.sh
+      - name: Summarize failed build
+        if: failure()
+        run: |
+          find shinchiro_mpv_winbuild_cmake/build64 -name '*.log' -size +0 -printf '%T@ %p\n' | sort -nr | head -10 | cut -d' ' -f2- | xargs -r tail -n 18
+      - uses: actions/upload-artifact@v7
+        with:
+          name: libmpv-windows-x64-${{ inputs.apply_rife_patches && 'rife' || 'baseline' }}
+          path: dist/
+          if-no-files-found: error
