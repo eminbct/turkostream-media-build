@@ -10,6 +10,10 @@ for key in ("state", "error", "made", "left-out", "frame-p95-ms", "level", "dupl
     if f'"{key}"' not in source.split("static struct mp_tags *metadata")[1].split("return t;")[0]:
         raise SystemExit("Missing metadata: " + key)
 
+for key in ("factor", "same", "cut", "level", "library", "model", "max-width", "max-height"):
+    if f'"{key}"' not in source.split("static const m_option_t vf_opts_fields[]")[1]:
+        raise SystemExit("Missing filter option: " + key)
+
 midpoint = re.search(r"static bool midpoint\(.*?\n}", source, re.S)[0]
 motion = re.search(r"    \*res = ok && c.cut .*?;", source)[0]
 limits = "\n".join(re.findall(r"^#define (?:CUT|GAP) .*$", source, re.M))
@@ -24,7 +28,7 @@ harness = """
 #define mp_mutex_unlock(x) ((void)0)
 struct source { void *img; double pts; };
 struct job { float t; int level; };
-struct options { double same; };
+struct options { double same, cut; };
 struct priv {
     struct source last;
     void *shown;
@@ -60,7 +64,7 @@ static bool put_job(struct priv *p, int g, struct job *j, double pts) {
 static void note_source_frame(struct priv *p, double len) {}
 MIDPOINT
 int main(void) {
-    struct options opts = {0};
+    struct options opts = {.cut = CUT};
     struct priv p = {.opts = &opts};
     struct source b = {&opts, 0};
     assert(midpoint(&p, 1, &b) && !made && !copies);
@@ -76,6 +80,13 @@ int main(void) {
         assert(fabs(timestamp - (p.last.pts + b.pts) / 2) < 1e-12);
     }
     assert(made == 333 && copies == 667 && copies == p.duplicates && !p.left_out);
+    c.cut = 0.5;
+    opts.cut = 0.4;
+    bool motion;
+    assert(moves(&p, NULL, NULL, &motion) && !motion);
+    opts.cut = CUT;
+    c.brightest = 1;
+    assert(moves(&p, NULL, NULL, &motion) && motion);
     c.cut = 0;
     level = -1;
     assert(midpoint(&p, 1, &b) && p.left_out == 1 && copies == 668);

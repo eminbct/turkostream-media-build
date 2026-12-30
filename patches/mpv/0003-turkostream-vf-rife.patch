@@ -1,5 +1,5 @@
 diff --git a/video/filter/vf_rife.c b/video/filter/vf_rife.c
-index 0c269f8..3a8425c 100644
+index 8a0b930..1819bd9 100644
 --- a/video/filter/vf_rife.c
 +++ b/video/filter/vf_rife.c
 @@ -30,6 +30,10 @@
@@ -26,7 +26,7 @@ index 0c269f8..3a8425c 100644
      int gpu; // of rife_options, or ANY_GPU
      double fps;
 +    int factor;
-+    double same;
++    double same, cut;
      double display;
      char *level; // for rife_find_level
      int network_lines;
@@ -63,7 +63,7 @@ index 0c269f8..3a8425c 100644
      if (!ok)
          fail(p, p->lib.error());
 -    *res = ok && c.cut <= CUT && c.brightest >= SAME;
-+    *res = ok && c.cut <= CUT && c.brightest > 0 && c.brightest >= p->opts->same;
++    *res = ok && c.cut <= p->opts->cut && c.brightest > 0 && c.brightest >= p->opts->same;
      return ok;
  }
  
@@ -210,12 +210,21 @@ index 0c269f8..3a8425c 100644
      struct rife_lib l;
  #define LOAD(field, name) \
      if (!(l.field = (void *)dlsym(h, name))) { \
-@@ -1420,6 +1498,8 @@ static const m_option_t vf_opts_fields[] = {
+@@ -1420,6 +1498,9 @@ static const m_option_t vf_opts_fields[] = {
      {"model", OPT_STRING(model), .flags = M_OPT_FILE},
      {"cache", OPT_STRING(cache), .flags = M_OPT_FILE},
      {"gpu", OPT_CHOICE(gpu, {"auto", ANY_GPU}), M_RANGE(RIFE_PROCESSOR, 99)},
 +    {"factor", OPT_CHOICE(factor, {"off", 0}, {"2", 2})},
++    {"cut", OPT_DOUBLE(cut), M_RANGE(0, 1)},
 +    {"same", OPT_DOUBLE(same), M_RANGE(0, 255)},
      {"fps", OPT_DOUBLE(fps), M_RANGE(0, 1000)},
      {"display", OPT_DOUBLE(display), M_RANGE(0, 1000)},
      {"level", OPT_STRING(level)},
+@@ -1438,6 +1519,7 @@ const struct mp_user_filter_entry vf_rife = {
+         .priv_size = sizeof(OPT_BASE_STRUCT),
+         .priv_defaults = &(const OPT_BASE_STRUCT) {
+             .library = LIBRARY,
++            .cut = CUT,
+             .gpu = ANY_GPU,
+             .level = "quality",
+             .share = 0.7,

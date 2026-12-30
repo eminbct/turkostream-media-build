@@ -1,5 +1,5 @@
 diff --git a/meson.build b/meson.build
-index 0cd20d1..c6142fa 100644
+index eddda68..c6142fa 100644
 --- a/meson.build
 +++ b/meson.build
 @@ -1439,6 +1439,9 @@ if features['rife']
@@ -10,20 +10,20 @@ index 0cd20d1..c6142fa 100644
 +        sources += files('video/filter/rife_frames_d3d11.c')
 +    endif
  endif
-
+ 
  d3d_hwaccel = get_option('d3d-hwaccel').require(
 diff --git a/video/filter/rife_frames.h b/video/filter/rife_frames.h
-index 2abc9c2..4859478 100644
+index e8ec79f..4859478 100644
 --- a/video/filter/rife_frames.h
 +++ b/video/filter/rife_frames.h
 @@ -18,6 +18,7 @@
  #pragma once
-
+ 
  #include <stdbool.h>
 +#include <stdatomic.h>
-
+ 
  #include "rife.h" // of rife.cpp, Apache-2.0
-
+ 
 @@ -44,6 +45,12 @@ struct rife_lib {
      rife_status (*set_gap)(rife *, float);
      const char *(*error)(void);
@@ -48,11 +48,11 @@ index 2abc9c2..4859478 100644
 +    struct mp_sws_context *sws;
 +#endif
  };
-
+ 
  struct rife_frames_fns {
 @@ -88,3 +101,13 @@ struct rife_frames_fns {
  };
-
+ 
  extern const struct rife_frames_fns rife_frames_memory;
 +
 +#ifdef _WIN32
@@ -389,7 +389,7 @@ index 0000000..3b2829b
 +           ID3D11Fence_GetCompletedValue(s->fence) == s->use.signal;
 +}
 diff --git a/video/filter/rife_frames_memory.c b/video/filter/rife_frames_memory.c
-index b179ba6..d781c7c 100644
+index 7af3870..d781c7c 100644
 --- a/video/filter/rife_frames_memory.c
 +++ b/video/filter/rife_frames_memory.c
 @@ -58,6 +58,12 @@ static struct mp_pin *init(struct rife_frames *r)
@@ -416,7 +416,7 @@ index b179ba6..d781c7c 100644
 +#endif
      return planar(&fmt, img->imgfmt);
  }
-
+ 
 @@ -80,6 +91,13 @@ static struct mp_image *import(struct rife_frames *r, struct mp_image *img)
  static void describe(struct rife_frames *r, struct mp_image *img, rife_video *v)
  {
@@ -443,7 +443,7 @@ index b179ba6..d781c7c 100644
      if (img)
          mp_image_copy_attributes(img, like);
 @@ -105,6 +127,13 @@ static struct mp_image *new_output(struct rife_frames *r, struct mp_image *like)
-
+ 
  static void as_input(struct mp_image *img, rife_frame *frame)
  {
 +#ifdef _WIN32
@@ -457,7 +457,7 @@ index b179ba6..d781c7c 100644
          frame->plane[n] = img->planes[n];
          frame->stride[n] = img->stride[n];
 @@ -115,6 +144,12 @@ static void as_input(struct mp_image *img, rife_frame *frame)
-
+ 
  static void as_output(struct mp_image *img, rife_output *out)
  {
 +#ifdef _WIN32
@@ -487,10 +487,10 @@ index b179ba6..d781c7c 100644
      if (v->given_width) {
          given.width = v->given_width;
 diff --git a/video/filter/vf_rife.c b/video/filter/vf_rife.c
-index 0c269f8..3f87f2b 100644
+index 1819bd9..1a4c960 100644
 --- a/video/filter/vf_rife.c
 +++ b/video/filter/vf_rife.c
-@@ -76,6 +76,7 @@ struct opts {
+@@ -81,6 +81,7 @@ struct opts {
      int network_lines;
      int max_width;
      int max_height;
@@ -498,7 +498,28 @@ index 0c269f8..3f87f2b 100644
      int gpu_mhz;
      double share; // of the time between output frames that the GPU may take
  };
-@@ -289,7 +290,8 @@ static void open_network(struct opening *o)
+@@ -187,6 +188,9 @@ struct priv {
+     double ms[WINDOW], frame_ms[WINDOW];
+     int num_ms, at_ms, num_frame_ms, at_frame_ms;
+     int64_t made, passed, left_out, duplicates;
++#ifdef _WIN32
++    bool hw_shared; // last successfully completed output, under lock
++#endif
+     char level[16];               // in use
+     const rife_gpu *device;       // that computes, NULL before there is a network
+     double source_fps, output_fps, interval_ms;
+@@ -196,6 +200,10 @@ static void set_state(struct priv *p, enum state state)
+ {
+     mp_mutex_lock(&p->lock);
+     p->state = state;
++#ifdef _WIN32
++    if (state != WORKING)
++        p->hw_shared = false;
++#endif
+     mp_mutex_unlock(&p->lock);
+ }
+ 
+@@ -297,7 +305,8 @@ static void open_network(struct opening *o)
  {
      struct priv *p = o->p;
      bool any = p->opts->gpu == ANY_GPU;
@@ -508,7 +529,7 @@ index 0c269f8..3f87f2b 100644
      rife_options options = {
          .model = p->model,
          .gpu = o->gpu,
-@@ -476,6 +478,9 @@ static void close_network(struct priv *p)
+@@ -484,6 +493,9 @@ static void close_network(struct priv *p)
      while (unfinished(p) || p->running)
          mp_cond_wait(&p->wakeup, &p->lock);
      mp_mutex_unlock(&p->lock);
@@ -518,7 +539,7 @@ index 0c269f8..3f87f2b 100644
      if (p->r)
          keep(p, p->r, p->gpu, &p->video);
      p->r = NULL;
-@@ -536,6 +541,11 @@ static bool ready_network(struct priv *p, struct mp_image *img)
+@@ -544,6 +556,11 @@ static bool ready_network(struct priv *p, struct mp_image *img)
          struct opening *o = talloc_zero(NULL, struct opening);
          o->p = p;
          o->video = v;
@@ -530,7 +551,7 @@ index 0c269f8..3f87f2b 100644
          if (mp_thread_create(&p->opener, opener, o)) {
              talloc_free(o);
              return false;
-@@ -584,6 +594,15 @@ static void compute(struct priv *p, struct job *j)
+@@ -592,9 +609,21 @@ static void compute(struct priv *p, struct job *j)
      j->failed = j->b ? p->lib.interpolate(p->r, &j->fa, &j->fb, j->t, j->level, &out)
                       : p->lib.pass(p->r, &j->fa, &out);
      j->spent = mp_time_ns() - start;
@@ -546,7 +567,13 @@ index 0c269f8..3f87f2b 100644
      if (j->failed)
          fail(p, p->lib.error());
      mp_mutex_lock(&p->lock);
-@@ -668,6 +687,15 @@ static bool put_job(struct priv *p, int generation, struct job *j, double pts)
++#ifdef _WIN32
++    p->hw_shared = !j->failed && out.shared != NULL;
++#endif
+     p->credit += j->expected - out.milliseconds * (1 + p->wanted_gap);
+     if (j->b && !j->failed) {
+         p->made++;
+@@ -676,6 +705,15 @@ static bool put_job(struct priv *p, int generation, struct job *j, double pts)
      compute(p, j);
      p->spent += j->spent;
      bool ok = !j->failed;
@@ -562,7 +589,7 @@ index 0c269f8..3f87f2b 100644
      if (ok) {
          put(p, generation, MAKE_FRAME(MP_FRAME_VIDEO, img), NULL);
          j->out = NULL;
-@@ -764,7 +792,8 @@ static bool put_source(struct priv *p, int generation, struct source *s, double
+@@ -772,7 +810,8 @@ static bool put_source(struct priv *p, int generation, struct source *s, double
      mp_mutex_lock(&p->lock);
      p->passed++;
      mp_mutex_unlock(&p->lock);
@@ -572,7 +599,7 @@ index 0c269f8..3f87f2b 100644
          struct job *j = new_job(p, s, NULL);
          return j && put_job(p, generation, j, pts);
      }
-@@ -1018,6 +1047,21 @@ static bool take(struct priv *p, int generation, struct mp_frame frame)
+@@ -1070,6 +1109,26 @@ static bool take(struct priv *p, int generation, struct mp_frame frame)
          set_state(p, OPENING);
          return put_unchanged(p, generation, img);
      }
@@ -586,37 +613,67 @@ index 0c269f8..3f87f2b 100644
 +        talloc_free(img);
 +        img = converted;
 +    }
++    if (img->imgfmt != IMGFMT_D3D11) {
++        mp_mutex_lock(&p->lock);
++        p->hw_shared = false;
++        mp_mutex_unlock(&p->lock);
++    }
 +    if (p->last.img && p->last.img->imgfmt != img->imgfmt) {
 +        mp_image_unrefp(&p->last.img);
 +        p->shown = NULL;
 +    }
 +#endif
      set_state(p, WORKING);
-
-     struct source b = {img, evened(p, img), ++p->ids};
-@@ -1294,12 +1338,20 @@ static const struct mp_filter_info vf_rife_filter = {
-
+ 
+     struct source b = {img, p->opts->factor ? img->pts : evened(p, img), ++p->ids};
+@@ -1270,6 +1329,10 @@ static struct mp_tags *metadata(struct priv *p)
+     double ms[WINDOW];
+     mp_mutex_lock(&p->lock);
+     mp_tags_set_str(t, "state", states[p->state]);
++#ifdef _WIN32
++    bool shared = p->state == WORKING && p->hw_shared && !atomic_load(&p->frames.fallback);
++    mp_tags_set_str(t, "hw-shared", shared ? "yes" : "no");
++#endif
+     if (p->error)
+         mp_tags_set_str(t, "error", p->error);
+     NUMBER("source-fps", "%.3f", p->source_fps);
+@@ -1350,24 +1413,9 @@ static const struct mp_filter_info vf_rife_filter = {
  static bool load_library(struct priv *p)
  {
-+#ifdef _WIN32
+ #ifdef _WIN32
+-    // The host verifies the DLL digest before configuring the filter.
+-    // Reject relative, drive-relative, UNC, device and alternate stream paths.
+-    const wchar_t *file = mp_from_utf8(p, p->opts->library);
+-    const wchar_t suffix[] = L"\\media\\rife\\rife.dll";
+-    wchar_t *full = talloc_array(p, wchar_t, MP_PATH_MAX);
+-    if (!file || !((file[0] >= L'A' && file[0] <= L'Z') ||
+-                   (file[0] >= L'a' && file[0] <= L'z')) ||
+-        file[1] != L':' || (file[2] != L'\\' && file[2] != L'/') ||
+-        wcschr(file + 2, L':'))
+-        return false;
+-    DWORD n = GetFullPathNameW(file, MP_PATH_MAX, full, NULL);
+-    if (n >= MP_PATH_MAX || n < wcslen(suffix) ||
+-        _wcsicmp(full + n - wcslen(suffix), suffix))
+-        return false;
+-    void *h = LoadLibraryExW(full, NULL, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR |
+-                                        LOAD_LIBRARY_SEARCH_SYSTEM32);
 +    void *h = rife_d3d11_library(p->opts->library);
-+    if (!h) {
-+        MP_ERR(p, "Cannot open the application media/rife/rife.dll\n");
-+        return false;
-+    }
-+#else
-     void *h = dlopen(p->opts->library, RTLD_NOW | RTLD_LOCAL);
      if (!h) {
-         MP_ERR(p, "%s\n", dlerror());
+-        MP_ERR(p, "Could not load rife.dll (Windows error %lu)\n", GetLastError());
++        MP_ERR(p, "Cannot open the application media/rife/rife.dll\n");
          return false;
      }
+ #else
+@@ -1377,7 +1425,7 @@ static bool load_library(struct priv *p)
+         return false;
+     }
+ #endif
 -    struct rife_lib l;
-+#endif
 +    struct rife_lib l = {0};
  #define LOAD(field, name) \
      if (!(l.field = (void *)dlsym(h, name))) { \
          MP_ERR(p, "%s has no " name "\n", p->opts->library); \
-@@ -1320,6 +1372,13 @@ static bool load_library(struct priv *p)
+@@ -1398,6 +1446,13 @@ static bool load_library(struct priv *p)
      LOAD(error_code, "rife_error_code")
      LOAD(best_gpu, "rife_best_gpu")
      LOAD(describe_gpu, "rife_describe_gpu")
@@ -630,7 +687,7 @@ index 0c269f8..3f87f2b 100644
  #undef LOAD
      p->lib = l;
      return true;
-@@ -1371,6 +1430,10 @@ static struct mp_filter *vf_rife_create(struct mp_filter *parent, void *options)
+@@ -1449,6 +1504,10 @@ static struct mp_filter *vf_rife_create(struct mp_filter *parent, void *options)
          .f = f,
          .lib = &p->lib,
      };
@@ -641,7 +698,7 @@ index 0c269f8..3f87f2b 100644
      p->max_in = p->frames.fns->of_decoder ? 1 : MAX_IN;
      p->max_out = p->frames.fns->of_decoder ? 5 : MAX_OUT;
      p->frames.priv = talloc_zero_size(p, p->frames.fns->priv_size);
-@@ -1426,6 +1489,9 @@ static const m_option_t vf_opts_fields[] = {
+@@ -1507,6 +1566,9 @@ static const m_option_t vf_opts_fields[] = {
      {"network-lines", OPT_INT(network_lines), M_RANGE(0, 16384)},
      {"max-width", OPT_INT(max_width), M_RANGE(0, 16384)},
      {"max-height", OPT_INT(max_height), M_RANGE(0, 16384)},
@@ -651,11 +708,11 @@ index 0c269f8..3f87f2b 100644
      {"gpu-mhz", OPT_INT(gpu_mhz), M_RANGE(0, 10000)},
      {"share", OPT_DOUBLE(share), M_RANGE(0.01, 1)},
      {0}
-@@ -1438,6 +1504,7 @@ const struct mp_user_filter_entry vf_rife = {
+@@ -1519,6 +1581,7 @@ const struct mp_user_filter_entry vf_rife = {
          .priv_size = sizeof(OPT_BASE_STRUCT),
          .priv_defaults = &(const OPT_BASE_STRUCT) {
              .library = LIBRARY,
 +            .share_memory = true,
+             .cut = CUT,
              .gpu = ANY_GPU,
              .level = "quality",
-             .share = 0.7,

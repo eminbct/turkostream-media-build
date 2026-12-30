@@ -39,6 +39,12 @@ if dll.name == "rife.dll":
     for symbol in api + (interop_api if sys.argv[2] == "true" else []):
         require(symbol in exports, symbol)
 else:
+    system = set("""advapi32 avicap32 avrt bcrypt bcryptprimitives crypt32 d2d1 d3d11
+        dwmapi dwrite dxgi gdi32 imm32 iphlpapi kernel32 ntdll ole32 oleaut32 opengl32
+        secur32 setupapi shcore shell32 shlwapi user32 userenv uxtheme version winmm
+        wldap32 ws2_32""".split())
+    require(all(i in {name + ".dll" for name in system} or i.startswith("api-ms-win-")
+                for i in imports), "system imports only, no Vulkan loader dependency")
     for symbol in ("mpv_create", "mpv_initialize", "mpv_command", "mpv_terminate_destroy"):
         require(symbol in exports, symbol)
     for key in ("motion-algo", "gpu-next"):
@@ -61,8 +67,12 @@ else:
         require((symbol in exports) == patched, f"{symbol} exported={patched}")
     for key in api + ["frame-p95-ms", "left-out"]:
         require((key.encode() in data) == patched, f"vf_rife {key} present={patched}")
+    interop = sys.argv[3] == "true"
+    for key in interop_api + ["hw-shared", "share-memory"]:
+        require((key.encode() + b"\0" in data) == interop, f"D3D11 {key} present={interop}")
     if patched:
-        for key in ("state", "error", "made", "level", "duplicates", "factor", "same"):
+        for key in ("state", "error", "made", "level", "duplicates", "factor", "same", "cut",
+                    "max-width", "max-height", "library", "model"):
             require(key.encode() + b"\0" in data, "vf_rife " + key)
     require("dovi_parse_unspec62_nalu" in dll.with_name("libdovi.txt").read_text(),
             "static libdovi parser linked")

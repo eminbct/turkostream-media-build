@@ -60,7 +60,7 @@ build 64 x86_64 ''
 ninja -C "$build" mpv-download
 if [[ -e "$src/mpv/video/filter/rife.h" ]]; then
     git -C "$src/mpv" restore --worktree .
-    rm -f "$src/mpv/video/filter/"{rife.h,rife_frames.h,rife_frames_memory.c,vf_rife.c}
+    rm -f "$src/mpv/video/filter/"{rife.h,rife_frames.h,rife_frames_memory.c,rife_frames_d3d11.c,vf_rife.c}
 fi
 test "$(git -C "$src/mpv" rev-parse HEAD)" = "$(python -c "import json; print(json.load(open('$root/sources.lock.json'))['sources']['mpv']['commit'])")"
 if [[ "$PATCHED" == true ]]; then
@@ -68,6 +68,13 @@ if [[ "$PATCHED" == true ]]; then
         git -C "$src/mpv" apply --check "$p"
         git -C "$src/mpv" apply "$p"
     done
+    if [[ "$INTEROP" == true ]]; then
+        interop="$root/patches/win32-interop"
+        git -C "$root/rife_cpp" apply --check "$interop/rife-win32-shared.patch"
+        git -C "$root/rife_cpp" apply "$interop/rife-win32-shared.patch"
+        git -C "$src/mpv" apply --check "$interop/mpv-vf-rife-d3d11.patch"
+        git -C "$src/mpv" apply "$interop/mpv-vf-rife-d3d11.patch"
+    fi
     cp "$root/rife_cpp/include/rife.h" "$src/mpv/video/filter/"
 fi
 if [[ ! -f "$prefix/.ready" ]]; then
@@ -92,4 +99,4 @@ if [[ "$PATCHED" == true ]]; then
     cp rife_cpp/NOTICE dist/NOTICE.rife
     cp rife_cpp/LICENSE dist/LICENSE.rife
 fi
-python scripts/audit.py dist/libmpv-2.dll "$PATCHED"
+python scripts/audit.py dist/libmpv-2.dll "$PATCHED" "$INTEROP"

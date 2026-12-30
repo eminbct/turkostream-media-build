@@ -1,10 +1,15 @@
 name: Windows x64 libmpv
-run-name: libmpv x64 (vf_rife=${{ inputs.apply_rife_patches }})
+run-name: libmpv x64 (vf_rife=${{ inputs.apply_rife_patches }}, D3D11=${{ inputs.apply_d3d11_interop }})
 on:
   workflow_dispatch:
     inputs:
       apply_rife_patches:
         description: Apply vf_rife and TurkoStream cadence patches
+        required: true
+        type: boolean
+        default: false
+      apply_d3d11_interop:
+        description: Enable D3D11 shared textures (requires vf_rife)
         required: true
         type: boolean
         default: false
@@ -20,7 +25,11 @@ jobs:
         shell: bash
     env:
       PATCHED: ${{ inputs.apply_rife_patches }}
+      INTEROP: ${{ inputs.apply_d3d11_interop }}
     steps:
+      - name: Validate patch selection
+        if: inputs.apply_d3d11_interop && !inputs.apply_rife_patches
+        run: echo "D3D11 interop requires apply_rife_patches=true" >&2; exit 1
       - name: Install host tools
         run: |
           pacman-key --init
@@ -37,6 +46,7 @@ jobs:
         with:
           path: shinchiro_mpv_winbuild_cmake/clang_root
           key: sdk-v1-${{ hashFiles('sources.lock.json', 'scripts/recipe.py', 'scripts/build.sh') }}
+          restore-keys: sdk-v1-0ee02380b818be0af50b5c9b8c01aa3229b1e19eb024b7d9922e61b8a66d88e6
       - uses: actions/cache/restore@v6
         if: steps.sdk.outputs.cache-matched-key == ''
         with:
@@ -73,6 +83,6 @@ jobs:
           find shinchiro_mpv_winbuild_cmake/build64 -name '*.log' -size +0 -printf '%T@ %p\n' | sort -nr | sed -n '1,10p' | cut -d' ' -f2- | xargs -r tail -n 18
       - uses: actions/upload-artifact@v7
         with:
-          name: libmpv-windows-x64-${{ inputs.apply_rife_patches && 'rife' || 'baseline' }}
+          name: libmpv-windows-x64-${{ inputs.apply_d3d11_interop && 'rife-d3d11' || inputs.apply_rife_patches && 'rife' || 'baseline' }}
           path: dist/
           if-no-files-found: error
