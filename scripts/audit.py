@@ -40,7 +40,10 @@ if dll.name == "rife.dll":
 else:
     for symbol in ("mpv_create", "mpv_initialize", "mpv_command", "mpv_terminate_destroy"):
         require(symbol in exports, symbol)
-    for key in ("motion-algo", "gpu-next", "--enable-libplacebo", "--enable-openssl"):
+    for key in ("motion-algo", "gpu-next", "--enable-libplacebo", "--enable-openssl",
+                "--enable-gpl", "--enable-version3", "--disable-nonfree", "--disable-ffnvcodec",
+                "--disable-cuda", "--disable-cuvid", "--disable-nvdec", "--disable-nvenc",
+                "--disable-libfdk-aac"):
         require(key.encode() in data, key)
     require(not re.search(rb"--enable-(?:nonfree|cuda|cuvid|nvdec|nvenc|libfdk-aac)", data),
             "FFmpeg configuration")

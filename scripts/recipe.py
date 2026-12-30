@@ -43,7 +43,7 @@ for name, rev in pins.items():
         recipe = recipe.replace("-Dlibmpv=true", "-Dlibmpv=true -Dgpl=true -Dcuda-hwaccel=disabled -Dcuda-interop=disabled")
         recipe = recipe.replace("        -Dpdf-build=enabled", "        -Dpdf-build=disabled")
         # Package only the DLL. Keep link evidence before the PE is stripped.
-        recipe = recipe.split("    BUILD_COMMAND")[0] + """        -Dc_link_args=-Wl,-Map,mpv-link.map
+        recipe = recipe.split("    BUILD_COMMAND")[0] + """        -Dc_link_args=-Wl,-Map,mpv-link.map,-u,avcodec_configuration
     BUILD_COMMAND ${EXEC} LTO_JOB=1 ninja -C <BINARY_DIR> libmpv-2.dll
     INSTALL_COMMAND ""
     LOG_DOWNLOAD 1 LOG_CONFIGURE 1 LOG_BUILD 1
