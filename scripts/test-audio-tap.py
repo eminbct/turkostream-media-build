@@ -28,6 +28,21 @@ dll.mpv_audio_tap_read.argtypes = [c.c_void_p, c.c_double, c.POINTER(c.c_int16),
                                    c.c_int32, c.POINTER(c.c_double), c.POINTER(c.c_uint64)]
 
 
+dll.mpv_audio_tap_me_read.argtypes = dll.mpv_audio_tap_read.argtypes
+
+
+class DecodeInfo(c.Structure):
+    _fields_ = [("rate", c.c_int32), ("channels", c.c_int32),
+                ("kbps", c.c_int32), ("codec", c.c_int32),
+                ("duration", c.c_double), ("pts", c.c_double),
+                ("mono", c.c_int32), ("me", c.c_int32)]
+
+
+dll.mpv_fusion_decode.argtypes = [c.c_char_p, c.c_int32, c.c_double, c.c_double,
+                                  c.POINTER(c.c_int16), c.POINTER(c.c_int16),
+                                  c.c_int32, c.POINTER(DecodeInfo)]
+
+
 def check(rc):
     if rc < 0:
         raise RuntimeError(f"mpv returned {rc}")
@@ -75,6 +90,13 @@ with tempfile.TemporaryDirectory() as tmp:
                          for n in range(44100)))
         wav.writeframes(tone * 8)
 
+    data = path.read_bytes()
+    mono, me = (c.c_int16 * 4000)(), (c.c_int16 * 4000)()
+    meta = DecodeInfo()
+    assert dll.mpv_fusion_decode(data, len(data), 0.25, 0.2, mono, me, len(me), c.byref(meta)) == 0
+    assert (meta.rate, meta.channels, meta.codec, meta.mono, meta.me) == (44100, 2, 8, 3200, 3200)
+    assert 14000 < max(mono) < 14300 and max(map(abs, me)) <= 1
+
     ctx = dll.mpv_create()
     if not ctx:
         sys.exit("mpv_create failed")
@@ -90,9 +112,14 @@ with tempfile.TemporaryDirectory() as tmp:
         i = wait_for(lambda x: x.total_samples >= 8000)
         assert i.enabled and i.sample_rate == 16000 and i.audio_id == 1
         assert abs((i.end_pts - i.start_pts) * 16000 - i.total_samples) < 1e-5
-        first = read(-1, i.generation)
+        first = read(i.start_pts, i.generation)
         second = read(first + 0.2, i.generation)
         assert abs(second - first - 0.2) < 1e-7
+        latest = read(-1, i.generation)
+        pts, generation = c.c_double(), c.c_uint64()
+        assert dll.mpv_audio_tap_me_read(ctx, -1, me, 3200, c.byref(pts), c.byref(generation)) == 3200
+        assert generation.value == i.generation and pts.value >= latest - 1e-7
+        assert latest >= i.end_pts - 0.2 - 1e-7 and not any(me)
         command(b"seek", b"4", b"absolute+exact")
         j = wait_for(lambda x: x.generation > i.generation and x.total_samples >= 3200)
         assert read(-1, j.generation) > second

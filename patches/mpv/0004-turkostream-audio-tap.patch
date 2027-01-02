@@ -32,10 +32,10 @@ index a9c0227..2db9c3c 100644
      struct mp_aframe *output_aformat;
      // If true, there was a format change. output_aformat might have changed,
 diff --git a/include/mpv/client.h b/include/mpv/client.h
-index 37dde63..3409690 100644
+index 37dde63..7cf07cc 100644
 --- a/include/mpv/client.h
 +++ b/include/mpv/client.h
-@@ -502,6 +502,25 @@ MPV_EXPORT mpv_handle *mpv_create(void);
+@@ -502,6 +502,46 @@ MPV_EXPORT mpv_handle *mpv_create(void);
   */
  MPV_EXPORT int mpv_initialize(mpv_handle *ctx);
  
@@ -52,24 +52,46 @@ index 37dde63..3409690 100644
 +
 +MPV_EXPORT int mpv_audio_tap_set_enabled(mpv_handle *ctx, int enabled);
 +MPV_EXPORT int mpv_audio_tap_info_get(mpv_handle *ctx, mpv_audio_tap_info *out);
-+// Non-consuming snapshot. Negative from_pts selects the oldest sample.
++// Non-consuming snapshot. Negative from_pts selects the latest window.
 +// Returns the sample count or a negative mpv error. All outputs are required.
 +MPV_EXPORT int mpv_audio_tap_read(mpv_handle *ctx, double from_pts,
 +                                 int16_t *out_pcm, int32_t max_samples,
 +                                 double *actual_start_pts, uint64_t *out_generation);
++// Same snapshot semantics, last 30 s only. Returns zero for mono input.
++MPV_EXPORT int mpv_audio_tap_me_read(mpv_handle *ctx, double from_pts,
++                                    int16_t *out_pcm, int max_samples,
++                                    double *out_start_pts, uint64_t *out_generation);
++
++typedef struct mpv_fusion_decode_info {
++    int32_t sample_rate, channels, bitrate_kbps; // source, unknown bitrate = 0
++    int32_t codec_id; // 0 unknown, 1 AAC, 2 MP3, 3 Opus, 4 AC3, 5 EAC3,
++                      // 6 FLAC, 7 Vorbis, 8 PCM
++    double duration_sec;  // -1 if unknown
++    double first_pts_sec; // before skipping, 0 if unknown
++    int32_t out_mono_samples, out_me_samples;
++} mpv_fusion_decode_info;
++
++// Decode memory only, no player required. Each output has room for max_samples
++// signed 16-bit samples at 16 kHz. out_me is optional. max_sec=0 uses capacity.
++// Returns 0 or -1 arguments, -2 demux, -3 no audio, -4 decode, -5 resample.
++MPV_EXPORT int mpv_fusion_decode(const uint8_t *data, int32_t data_len,
++                                 double skip_sec, double max_sec,
++                                 int16_t *out_mono, int16_t *out_me,
++                                 int32_t max_samples, mpv_fusion_decode_info *out_info);
 +
  /**
   * Disconnect and destroy the mpv_handle. ctx will be deallocated with this
   * API call.
 diff --git a/meson.build b/meson.build
-index 656d156..e94b0d2 100644
+index 656d156..44a0dd5 100644
 --- a/meson.build
 +++ b/meson.build
-@@ -168,6 +168,7 @@ sources = files(
+@@ -168,6 +168,8 @@ sources = files(
  
      ## Player
      'player/audio.c',
 +    'player/audio_tap.c',
++    'player/fusion_decode.c',
      'player/client.c',
      'player/command.c',
      'player/configfiles.c',
@@ -111,10 +133,10 @@ index f403e55..0f673db 100644
              goto init_error;
 diff --git a/player/audio_tap.c b/player/audio_tap.c
 new file mode 100644
-index 0000000..84f0aaf
+index 0000000..b7ab36f
 --- /dev/null
 +++ b/player/audio_tap.c
-@@ -0,0 +1,213 @@
+@@ -0,0 +1,284 @@
 +// SPDX-License-Identifier: GPL-3.0-or-later
 +#include <math.h>
 +#include <stdatomic.h>
@@ -123,12 +145,13 @@ index 0000000..84f0aaf
 +
 +#include "audio/aframe.h"
 +#include "audio/format.h"
++#include "audio/chmap.h"
 +#include "common/common.h"
 +#include "mpv/client.h"
 +#include "osdep/threads.h"
 +#include "audio_tap.h"
 +
-+enum { RATE = 16000, CAPACITY = 180 * RATE, NO_RESET = -2 };
++enum { RATE = MP_TAP_RATE, CAPACITY = 180 * RATE, ME_CAPACITY = 30 * RATE, NO_RESET = -2 };
 +
 +struct mp_audio_tap {
 +    atomic_bool enabled;
@@ -137,10 +160,11 @@ index 0000000..84f0aaf
 +    mp_mutex lock;
 +    // Protected by lock. No core lock is taken by client calls.
 +    mpv_audio_tap_info info;
-+    int16_t *pcm;
++    int16_t *pcm, *me_pcm;
 +    int head;
-+    int rate, phase;
-+    double sum;
++    int rate, phase, channels;
++    bool me_valid;
++    double sum, me_sum;
 +};
 +
 +struct mp_audio_tap *mp_audio_tap_create(void)
@@ -158,6 +182,7 @@ index 0000000..84f0aaf
 +{
 +    mp_mutex_destroy(&t->lock);
 +    free(t->pcm);
++    free(t->me_pcm);
 +    talloc_free(t);
 +}
 +
@@ -165,7 +190,8 @@ index 0000000..84f0aaf
 +{
 +    t->info.generation++;
 +    t->info.total_samples = t->head = t->phase = t->rate = 0;
-+    t->info.start_pts = t->info.end_pts = t->sum = 0;
++    t->info.start_pts = t->info.end_pts = t->sum = t->me_sum = 0;
++    t->me_valid = false;
 +}
 +
 +// One playback producer. Publish even while a client is copying samples.
@@ -194,13 +220,18 @@ index 0000000..84f0aaf
 +    if (!!enabled != t->info.enabled) {
 +        if (enabled) {
 +            t->pcm = malloc(CAPACITY * sizeof(*t->pcm));
-+            if (!t->pcm) {
++            t->me_pcm = malloc(ME_CAPACITY * sizeof(*t->me_pcm));
++            if (!t->pcm || !t->me_pcm) {
++                free(t->pcm);
++                free(t->me_pcm);
++                t->pcm = t->me_pcm = NULL;
 +                mp_mutex_unlock(&t->lock);
 +                return MPV_ERROR_NOMEM;
 +            }
 +        } else {
 +            free(t->pcm);
-+            t->pcm = NULL;
++            free(t->me_pcm);
++            t->pcm = t->me_pcm = NULL;
 +        }
 +        clear_ring(t);
 +        t->info.enabled = !!enabled;
@@ -222,9 +253,9 @@ index 0000000..84f0aaf
 +    return 0;
 +}
 +
-+int mpv_audio_tap_read(mpv_handle *ctx, double from_pts, int16_t *out_pcm,
-+                       int32_t max_samples, double *actual_start_pts,
-+                       uint64_t *out_generation)
++static int tap_read(mpv_handle *ctx, double from_pts, int16_t *out_pcm,
++                    int max_samples, double *actual_start_pts,
++                    uint64_t *out_generation, bool me)
 +{
 +    if (!ctx || !isfinite(from_pts) || !out_pcm || max_samples < 0 ||
 +        !actual_start_pts || !out_generation)
@@ -233,38 +264,80 @@ index 0000000..84f0aaf
 +    mp_mutex_lock(&t->lock);
 +    apply_reset(t);
 +    mpv_audio_tap_info *i = &t->info;
-+    int skip = 0;
-+    if (from_pts >= 0 && from_pts > i->start_pts) {
-+        // Round up, allowing a returned sample timestamp to round-trip.
-+        skip = MPMIN(i->total_samples,
-+                     ceil((from_pts - i->start_pts) * RATE - 1e-6));
++    int capacity = me ? ME_CAPACITY : CAPACITY;
++    int16_t *ring = me ? t->me_pcm : t->pcm;
++    int available = me && !t->me_valid ? 0 : MPMIN(i->total_samples, capacity);
++    double start = i->end_pts - (double)available / RATE;
++    int skip = from_pts < 0 ? MPMAX(0, available - max_samples) : 0;
++    if (from_pts >= 0 && from_pts > start) {
++        // Clamp before integer conversion, allowing sample timestamps to round-trip.
++        skip = MPMIN(available, ceil((from_pts - start) * RATE - 1e-6));
 +    }
-+    int count = MPMIN(max_samples, i->total_samples - skip);
-+    *actual_start_pts = i->start_pts + (double)skip / RATE;
++    int count = MPMIN(max_samples, available - skip);
++    *actual_start_pts = i->end_pts - (double)(available - skip) / RATE;
 +    *out_generation = i->generation;
 +    if (count) {
-+        int pos = (t->head + CAPACITY - i->total_samples + skip) % CAPACITY;
-+        int first = MPMIN(count, CAPACITY - pos);
-+        memcpy(out_pcm, t->pcm + pos, first * sizeof(*out_pcm));
-+        memcpy(out_pcm + first, t->pcm, (count - first) * sizeof(*out_pcm));
++        int pos = (t->head + capacity - available + skip) % capacity;
++        int first = MPMIN(count, capacity - pos);
++        memcpy(out_pcm, ring + pos, first * sizeof(*out_pcm));
++        memcpy(out_pcm + first, ring, (count - first) * sizeof(*out_pcm));
 +    }
 +    mp_mutex_unlock(&t->lock);
 +    return count;
 +}
 +
-+static double mono(uint8_t **planes, int fmt, bool planar, int channels, int n)
++int mpv_audio_tap_read(mpv_handle *ctx, double from_pts, int16_t *out_pcm,
++                       int32_t max_samples, double *actual_start_pts,
++                       uint64_t *out_generation)
 +{
-+    double sum = 0;
-+    for (int c = 0; c < channels; c++) {
-+        const void *p = planes[planar ? c : 0];
-+        size_t k = planar ? n : (size_t)n * channels + c;
-+        switch (fmt) {
-+        case AF_FORMAT_S16:   sum += ((const int16_t *)p)[k]; break;
-+        case AF_FORMAT_S32:   sum += ((const int32_t *)p)[k] / 65536.0; break;
-+        case AF_FORMAT_FLOAT: sum += ((const float *)p)[k] * 32768.0; break;
-+        }
++    return tap_read(ctx, from_pts, out_pcm, max_samples, actual_start_pts,
++                    out_generation, false);
++}
++
++int mpv_audio_tap_me_read(mpv_handle *ctx, double from_pts, int16_t *out_pcm,
++                          int max_samples, double *out_start_pts,
++                          uint64_t *out_generation)
++{
++    return tap_read(ctx, from_pts, out_pcm, max_samples, out_start_pts,
++                    out_generation, true);
++}
++
++void mp_audio_tap_matrix(double *matrix, const struct mp_chmap *map, int channels)
++{
++    int fc = channels >= 5 ? 2 : -1;
++    int lfe = channels >= 5 ? 3 : -1;
++    for (int c = 0; c < map->num; c++) {
++        if (map->speaker[c] == MP_SPEAKER_ID_FC)
++            fc = c;
++        if (map->speaker[c] == MP_SPEAKER_ID_LFE)
++            lfe = c;
 +    }
-+    return sum / channels;
++    int kept = channels - (fc >= 0) - (lfe >= 0 && lfe != fc);
++    double scale = 1.0 / sqrt((double)channels);
++    double me_scale = kept > 0 ? 1.0 / sqrt((double)kept) : 0;
++    for (int c = 0; c < channels; c++) {
++        matrix[c] = scale;
++        matrix[channels + c] = channels == 2 ? (c ? -0.5 : 0.5) :
++            channels == 1 || c == fc || c == lfe ? 0 : me_scale;
++    }
++}
++
++static double sample_at(const void *p, int fmt, size_t k)
++{
++    switch (fmt) {
++    case AF_FORMAT_U8:     return (((const uint8_t *)p)[k] - 128) / 128.0;
++    case AF_FORMAT_S16:    return ((const int16_t *)p)[k] / 32768.0;
++    case AF_FORMAT_S32:    return ((const int32_t *)p)[k] / 2147483648.0;
++    case AF_FORMAT_S64:    return ((const int64_t *)p)[k] / 0x1p63;
++    case AF_FORMAT_FLOAT:  return ((const float *)p)[k];
++    case AF_FORMAT_DOUBLE: return ((const double *)p)[k];
++    default: return 0;
++    }
++}
++
++static int16_t quantize(double value)
++{
++    return isfinite(value) ? lrint(MPCLAMP(value * 32768.0, -32768, 32767)) : 0;
 +}
 +
 +void mp_audio_tap_push(struct mp_audio_tap *t, struct mp_aframe *frame)
@@ -289,36 +362,56 @@ index 0000000..84f0aaf
 +    bool planar = af_fmt_is_planar(format);
 +    uint8_t **planes = mp_aframe_get_data_ro(frame);
 +    if (!planes || pts == MP_NOPTS_VALUE || !isfinite(pts) || rate <= 0 ||
-+        channels < 1 || channels > 8 || size <= 0 ||
-+        (fmt != AF_FORMAT_FLOAT && fmt != AF_FORMAT_S16 && fmt != AF_FORMAT_S32))
++        channels < 1 || channels > MP_NUM_CHANNELS || size <= 0 ||
++        fmt < AF_FORMAT_U8 || fmt > AF_FORMAT_DOUBLE)
 +        goto done;
 +
-+    if (t->rate && (t->dropped || rate != t->rate || fabs(pts - i->end_pts) > 0.5))
++    if (t->rate && (t->dropped || rate != t->rate || channels != t->channels ||
++                    fabs(pts - i->end_pts) > 0.5))
 +        clear_ring(t);
 +    t->dropped = false;
 +    if (!t->rate) {
 +        t->rate = rate;
++        t->channels = channels;
++        t->me_valid = channels >= 2;
 +        i->end_pts = pts;
 +    }
++
++    struct mp_chmap map = {0};
++    mp_aframe_get_chmap(frame, &map);
++    double matrix[2 * MP_NUM_CHANNELS];
++    mp_audio_tap_matrix(matrix, &map, channels);
 +
 +    // Rational box filter. Keep fractional input across frames (e.g. 44.1 kHz).
 +    int written = 0;
 +    for (int n = 0; n < size; n++) {
-+        double sample = mono(planes, fmt, planar, channels, n);
++        double sample = 0, me = 0;
++        for (int c = 0; c < channels; c++) {
++            double v = sample_at(planes[planar ? c : 0], fmt,
++                                 planar ? n : (size_t)n * channels + c);
++            sample += matrix[c] * v;
++            me += matrix[channels + c] * v;
++        }
++        sample = MPCLAMP(sample, -1.0, 1.0);
++        me = MPCLAMP(me, -1.0, 1.0);
 +        int left = RATE;
 +        while (left) {
 +            int take = MPMIN(left, rate - t->phase);
 +            t->sum += sample * take;
++            t->me_sum += me * take;
 +            left -= take;
 +            t->phase += take;
 +            if (t->phase == rate) {
-+                double v = t->sum / rate;
-+                t->pcm[t->head] = isfinite(v) ? lrint(MPCLAMP(v, -32768, 32767)) : 0;
++                // The 180 s ring wraps at a multiple of the 30 s ring.
++                _Static_assert(CAPACITY % ME_CAPACITY == 0, "ring alignment");
++                t->pcm[t->head] = quantize(t->sum / rate);
++                if (t->me_valid)
++                    t->me_pcm[t->head % ME_CAPACITY] = quantize(t->me_sum / rate);
 +                if (++t->head == CAPACITY)
 +                    t->head = 0;
 +                written++;
 +                t->phase = 0;
-+                t->sum = 0;
++                t->sum = t->me_sum = 0;
 +            }
 +        }
 +    }
@@ -330,10 +423,10 @@ index 0000000..84f0aaf
 +}
 diff --git a/player/audio_tap.h b/player/audio_tap.h
 new file mode 100644
-index 0000000..4ce42b2
+index 0000000..f33ccae
 --- /dev/null
 +++ b/player/audio_tap.h
-@@ -0,0 +1,12 @@
+@@ -0,0 +1,17 @@
 +// SPDX-License-Identifier: GPL-3.0-or-later
 +#pragma once
 +
@@ -346,6 +439,11 @@ index 0000000..4ce42b2
 +struct mp_audio_tap *mp_client_audio_tap(struct mpv_handle *ctx);
 +void mp_audio_tap_reset(struct mp_audio_tap *tap, int audio_id);
 +void mp_audio_tap_push(struct mp_audio_tap *tap, struct mp_aframe *frame);
++
++enum { MP_TAP_RATE = 16000 };
++struct mp_chmap;
++// Two rows (mono, music/effects), each with channels coefficients.
++void mp_audio_tap_matrix(double *matrix, const struct mp_chmap *map, int channels);
 diff --git a/player/client.c b/player/client.c
 index 0632333..88a0697 100644
 --- a/player/client.c
@@ -395,3 +493,269 @@ index 2e80019..e7eb966 100644
      struct mp_dispatch_queue *dispatch;
      struct mp_cancel *playback_abort;
      // Number of asynchronous tasks that still need to finish until MPContext
+diff --git a/player/fusion_decode.c b/player/fusion_decode.c
+new file mode 100644
+index 0000000..81ed62e
+--- /dev/null
++++ b/player/fusion_decode.c
+@@ -0,0 +1,260 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++#include <errno.h>
++#include <math.h>
++#include <stdio.h>
++#include <string.h>
++
++#include <libavcodec/avcodec.h>
++#include <libavformat/avformat.h>
++#include <libavutil/opt.h>
++#include <libswresample/swresample.h>
++
++#include "audio/chmap_avchannel.h"
++#include "mpv/client.h"
++#include "audio_tap.h"
++
++// Everything, including the read cursor and resampler delay, is per call.
++struct memory_input {
++    const uint8_t *data;
++    int size, pos;
++};
++
++static int read_memory(void *opaque, uint8_t *buf, int size)
++{
++    struct memory_input *in = opaque;
++    int n = FFMIN(size, in->size - in->pos);
++    if (n <= 0)
++        return AVERROR_EOF;
++    memcpy(buf, in->data + in->pos, n);
++    in->pos += n;
++    return n;
++}
++
++static int64_t seek_memory(void *opaque, int64_t offset, int whence)
++{
++    struct memory_input *in = opaque;
++    int base;
++    switch (whence & ~AVSEEK_FORCE) {
++    case AVSEEK_SIZE: return in->size;
++    case SEEK_SET: base = 0; break;
++    case SEEK_CUR: base = in->pos; break;
++    case SEEK_END: base = in->size; break;
++    default: return AVERROR(EINVAL);
++    }
++    if (offset < -base || offset > in->size - base)
++        return AVERROR(EINVAL);
++    return in->pos = base + offset;
++}
++
++static int deny_external_io(AVFormatContext *s, AVIOContext **pb,
++                            const char *url, int flags, AVDictionary **opts)
++{
++    return AVERROR(EPERM);
++}
++
++static int fusion_codec(enum AVCodecID id)
++{
++    switch (id) {
++    case AV_CODEC_ID_AAC: case AV_CODEC_ID_AAC_LATM: return 1;
++    case AV_CODEC_ID_MP3: return 2;
++    case AV_CODEC_ID_OPUS: return 3;
++    case AV_CODEC_ID_AC3: return 4;
++    case AV_CODEC_ID_EAC3: return 5;
++    case AV_CODEC_ID_FLAC: return 6;
++    case AV_CODEC_ID_VORBIS: return 7;
++    default: return !strncmp(avcodec_get_name(id), "pcm_", 4) ? 8 : 0;
++    }
++}
++
++struct fusion_output {
++    SwrContext *swr;
++    AVChannelLayout layout;
++    enum AVSampleFormat format;
++    int64_t skip;
++    int limit;
++    int16_t *mono, *me;
++    mpv_fusion_decode_info *info;
++};
++
++static int setup_output(struct fusion_output *out, const AVFrame *f, AVRational tb)
++{
++    mpv_fusion_decode_info *i = out->info;
++    i->sample_rate = f->sample_rate;
++    i->channels = f->ch_layout.nb_channels;
++    if (f->pts != AV_NOPTS_VALUE)
++        i->first_pts_sec = f->pts * av_q2d(tb);
++    if (i->channels < 1 || i->channels > MP_NUM_CHANNELS || i->sample_rate < 1 ||
++        av_channel_layout_copy(&out->layout, &f->ch_layout) < 0)
++        return -5;
++    out->format = f->format;
++    if (i->channels == 1)
++        out->me = NULL;
++    // One custom matrix, two independent S16 planes with identical timing.
++    AVChannelLayout dst;
++    av_channel_layout_default(&dst, out->me ? 2 : 1);
++    struct mp_chmap map;
++    mp_chmap_from_av_layout(&map, &f->ch_layout);
++    double matrix[2 * MP_NUM_CHANNELS];
++    mp_audio_tap_matrix(matrix, &map, i->channels);
++    if (swr_alloc_set_opts2(&out->swr, &dst, AV_SAMPLE_FMT_S16P, MP_TAP_RATE,
++                            &out->layout, out->format, i->sample_rate, 0, NULL) < 0 ||
++        av_opt_set_sample_fmt(out->swr, "internal_sample_fmt", AV_SAMPLE_FMT_FLTP, 0) < 0 ||
++        swr_set_matrix(out->swr, matrix, i->channels) < 0 ||
++        swr_init(out->swr) < 0)
++        return -5;
++    return 0;
++}
++
++static int convert_audio(struct fusion_output *out, const AVFrame *f)
++{
++    mpv_fusion_decode_info *i = out->info;
++    if (f && (f->sample_rate != i->sample_rate || f->format != out->format ||
++              av_channel_layout_compare(&f->ch_layout, &out->layout)))
++        return -5;
++
++    // Skip in output sample units. Feed a frame once, then drain buffered
++    // output without signaling EOF until the decoder is exhausted.
++    int16_t scratch[2][2048];
++    const uint8_t **src = f ? (const uint8_t **)f->extended_data : NULL;
++    int input = f ? f->nb_samples : 0;
++    while (i->out_mono_samples < out->limit) {
++        int pos = i->out_mono_samples;
++        int room = out->skip ? FFMIN(out->skip, 2048) : out->limit - pos;
++        uint8_t *dst[] = {
++            (uint8_t *)(out->skip ? scratch[0] : out->mono + pos),
++            out->me ? (uint8_t *)(out->skip ? scratch[1] : out->me + pos) : NULL,
++        };
++        int n = swr_convert(out->swr, dst, room, src, input);
++        if (n < 0)
++            return -5;
++        if (out->skip) {
++            out->skip -= n;
++        } else {
++            i->out_mono_samples += n;
++            if (out->me)
++                i->out_me_samples += n;
++        }
++        if (!n || (f && n < room))
++            break;
++        input = 0;
++    }
++    return 0;
++}
++
++static int decode_stream(AVFormatContext *fmt, int index, AVCodecContext *dec,
++                         AVPacket *pkt, AVFrame *frame, struct fusion_output *out)
++{
++    AVRational tb = fmt->streams[index]->time_base;
++    while (out->info->out_mono_samples < out->limit) {
++        int rc = av_read_frame(fmt, pkt);
++        if (rc < 0 && rc != AVERROR_EOF)
++            return -2;
++        bool end = rc == AVERROR_EOF;
++        if (!end && pkt->stream_index != index) {
++            av_packet_unref(pkt);
++            continue;
++        }
++        rc = avcodec_send_packet(dec, end ? NULL : pkt);
++        av_packet_unref(pkt);
++        if (rc < 0)
++            return -4;
++        for (;;) {
++            rc = avcodec_receive_frame(dec, frame);
++            if (rc == AVERROR_EOF)
++                return out->swr ? convert_audio(out, NULL) : -4;
++            if (rc == AVERROR(EAGAIN) && !end)
++                break;
++            if (rc < 0)
++                return -4;
++            if (!out->swr && setup_output(out, frame, tb) < 0)
++                return -5;
++            rc = convert_audio(out, frame);
++            av_frame_unref(frame);
++            if (rc < 0 || out->info->out_mono_samples == out->limit)
++                return rc;
++        }
++    }
++    return 0;
++}
++
++int mpv_fusion_decode(const uint8_t *data, int32_t data_len,
++                      double skip_sec, double max_sec,
++                      int16_t *out_mono, int16_t *out_me,
++                      int32_t max_samples, mpv_fusion_decode_info *out_info)
++{
++    if (!data || data_len <= 0 || !out_mono || !out_info || max_samples <= 0 ||
++        !isfinite(skip_sec) || skip_sec < 0 || skip_sec * MP_TAP_RATE >= 0x1p63 ||
++        !isfinite(max_sec) || max_sec < 0)
++        return -1;
++    *out_info = (mpv_fusion_decode_info){.duration_sec = -1};
++    struct fusion_output out = {
++        .mono = out_mono, .me = out_me, .info = out_info,
++        .skip = llround(skip_sec * MP_TAP_RATE), .limit = max_samples,
++    };
++    if (max_sec > 0 && max_sec * MP_TAP_RATE < max_samples)
++        out.limit = (int)(max_sec * MP_TAP_RATE);
++
++    int rc = -2;
++    struct memory_input in = {data, data_len, 0};
++    AVFormatContext *fmt = avformat_alloc_context();
++    AVCodecContext *dec = NULL;
++    AVPacket *pkt = NULL;
++    AVFrame *frame = NULL;
++    AVIOContext *io = NULL;
++    enum { BUF_SIZE = 32768 };
++    uint8_t *buf = av_malloc(BUF_SIZE);
++    if (!fmt || !buf)
++        goto done;
++    io = avio_alloc_context(buf, BUF_SIZE, 0, &in, read_memory, NULL, seek_memory);
++    if (!io)
++        goto done;
++    buf = NULL; // AVIO may replace this buffer during probing.
++    fmt->pb = io;
++    fmt->flags |= AVFMT_FLAG_CUSTOM_IO;
++    fmt->io_open = deny_external_io;
++    if (av_opt_set(fmt, "format_whitelist",
++                   "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,mpegts,aac,mp3,ogg,wav,flac,ac3,eac3", 0) < 0 ||
++        avformat_open_input(&fmt, NULL, NULL, NULL) < 0 ||
++        avformat_find_stream_info(fmt, NULL) < 0)
++        goto done;
++
++    rc = -3;
++    int index = av_find_best_stream(fmt, AVMEDIA_TYPE_AUDIO, -1, -1, NULL, 0);
++    if (index < 0)
++        goto done;
++    AVStream *st = fmt->streams[index];
++    const AVCodecParameters *par = st->codecpar;
++    out_info->codec_id = fusion_codec(par->codec_id);
++    if (par->bit_rate > 0)
++        out_info->bitrate_kbps = FFMIN(par->bit_rate / 1000, INT32_MAX);
++    if (st->duration != AV_NOPTS_VALUE)
++        out_info->duration_sec = st->duration * av_q2d(st->time_base);
++    else if (fmt->duration != AV_NOPTS_VALUE)
++        out_info->duration_sec = (double)fmt->duration / AV_TIME_BASE;
++
++    rc = -4;
++    const AVCodec *codec = avcodec_find_decoder(par->codec_id);
++    if (!codec)
++        goto done;
++    dec = avcodec_alloc_context3(codec);
++    pkt = av_packet_alloc();
++    frame = av_frame_alloc();
++    if (!dec || !pkt || !frame || avcodec_parameters_to_context(dec, par) < 0)
++        goto done;
++    dec->pkt_timebase = st->time_base;
++    if (avcodec_open2(dec, codec, NULL) < 0)
++        goto done;
++    rc = decode_stream(fmt, index, dec, pkt, frame, &out);
++done:
++    swr_free(&out.swr);
++    av_channel_layout_uninit(&out.layout);
++    av_frame_free(&frame);
++    av_packet_free(&pkt);
++    avcodec_free_context(&dec);
++    avformat_close_input(&fmt);
++    if (io)
++        av_freep(&io->buffer);
++    avio_context_free(&io);
++    av_free(buf);
++    return rc;
++}
