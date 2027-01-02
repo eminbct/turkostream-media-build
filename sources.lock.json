@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "updated": "2026-12-30",
+  "updated": "2027-01-02",
   "ci_repo": "eminbct/turkostream-media-build",
   "sources": {
     "mpv": {
@@ -24,9 +24,14 @@
     },
     "rife_cpp": {
       "repo": "https://github.com/playeriv65/rife.cpp.git",
-      "commit": "8361a3e993887fbc9e2c7da84fc1bd92327c6de3",
+      "commit": "82e32ca28c8b7e7c219bd62c778ae2d5ca674c56",
       "baseline_release_tag": "v0.2.1",
       "baseline_release_commit": "bf43d9e4a77968c826b776215ceccae1b597eb72",
+      "license": "Apache-2.0"
+    },
+    "rife_mpv": {
+      "repo": "https://github.com/playeriv65/rife.cpp.git",
+      "commit": "8361a3e993887fbc9e2c7da84fc1bd92327c6de3",
       "license": "Apache-2.0"
     },
     "zhongfly_mpv_winbuild": {

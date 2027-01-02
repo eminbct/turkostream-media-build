@@ -28,7 +28,7 @@ importları, `libdovi.txt` yapılandırma ve bağlayıcı kanıtını gösterir.
 
 ## Kaynak ve kapsam
 
-- [rife.cpp](https://github.com/playeriv65/rife.cpp/tree/8361a3e993887fbc9e2c7da84fc1bd92327c6de3)
+- [rife.cpp](https://github.com/playeriv65/rife.cpp/tree/82e32ca28c8b7e7c219bd62c778ae2d5ca674c56)
   için MSVC ile yalnız `rife_engine(rife SHARED)` hedefi derlenir. CUDA eklentisi
   yüklenmez. Vulkan, DXGI ve D3D12 yalnız sistem dizininden açılır.
   DLL, başlık, yükleyici farkı, Apache-2.0 lisansı ve NOTICE birlikte paketlenir.

@@ -65,7 +65,9 @@ if [[ -e "$src/mpv/video/filter/rife.h" ]]; then
 fi
 test "$(git -C "$src/mpv" rev-parse HEAD)" = "$(python -c "import json; print(json.load(open('$root/sources.lock.json'))['sources']['mpv']['commit'])")"
 if [[ "$PATCHED" == true ]]; then
-    for p in "$root"/rife_cpp/players/mpv/patches/000[12]-*.patch "$root"/patches/mpv/0003-turkostream-vf-rife.patch \
+    # The newer engine's vf_rife uses a different interpolation API than patch 0003.
+    (cd "$root" && bash scripts/fetch.sh rife_mpv)
+    for p in "$root"/rife_mpv/players/mpv/patches/000[12]-*.patch "$root"/patches/mpv/0003-turkostream-vf-rife.patch \
              "$root"/patches/mpv/0004-turkostream-audio-tap.patch; do
         git -C "$src/mpv" apply --check "$p"
         git -C "$src/mpv" apply "$p"
