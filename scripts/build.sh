@@ -60,11 +60,13 @@ build 64 x86_64 ''
 ninja -C "$build" mpv-download
 if [[ -e "$src/mpv/video/filter/rife.h" ]]; then
     git -C "$src/mpv" restore --worktree .
+    rm -f "$src/mpv/player/"audio_tap.{c,h}
     rm -f "$src/mpv/video/filter/"{rife.h,rife_frames.h,rife_frames_memory.c,rife_frames_d3d11.c,vf_rife.c}
 fi
 test "$(git -C "$src/mpv" rev-parse HEAD)" = "$(python -c "import json; print(json.load(open('$root/sources.lock.json'))['sources']['mpv']['commit'])")"
 if [[ "$PATCHED" == true ]]; then
-    for p in "$root"/rife_cpp/players/mpv/patches/000[12]-*.patch "$root"/patches/mpv/0003-turkostream-vf-rife.patch; do
+    for p in "$root"/rife_cpp/players/mpv/patches/000[12]-*.patch "$root"/patches/mpv/0003-turkostream-vf-rife.patch \
+             "$root"/patches/mpv/0004-turkostream-audio-tap.patch; do
         git -C "$src/mpv" apply --check "$p"
         git -C "$src/mpv" apply "$p"
     done

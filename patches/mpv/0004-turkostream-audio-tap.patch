@@ -1,0 +1,397 @@
+diff --git a/filters/f_output_chain.c b/filters/f_output_chain.c
+index e42c7a1..40355ea 100644
+--- a/filters/f_output_chain.c
++++ b/filters/f_output_chain.c
+@@ -1,4 +1,5 @@
+ #include "audio/aframe.h"
++#include "player/audio_tap.h"
+ #include "audio/out/ao.h"
+ #include "common/global.h"
+ #include "common/msg.h"
+@@ -316,6 +317,10 @@ static void output_chain_process(struct mp_filter *f)
+                                        mp_frame_get_pts(frame));
+         }
+ 
++        // Decoder PTS is corrected; user filters, speed and volume follow.
++        if (frame.type == MP_FRAME_AUDIO && p->public.audio_tap)
++            mp_audio_tap_push(p->public.audio_tap, frame.data);
++
+         mp_pin_in_write(p->filters_in, frame);
+     }
+ 
+diff --git a/filters/f_output_chain.h b/filters/f_output_chain.h
+index a9c0227..2db9c3c 100644
+--- a/filters/f_output_chain.h
++++ b/filters/f_output_chain.h
+@@ -35,6 +35,7 @@ struct mp_output_chain {
+     void *update_subtitles_ctx;
+ 
+     // --- for type==MP_OUTPUT_CHAIN_AUDIO
++    struct mp_audio_tap *audio_tap;
+     struct mp_aframe *input_aformat;
+     struct mp_aframe *output_aformat;
+     // If true, there was a format change. output_aformat might have changed,
+diff --git a/include/mpv/client.h b/include/mpv/client.h
+index 37dde63..3409690 100644
+--- a/include/mpv/client.h
++++ b/include/mpv/client.h
+@@ -502,6 +502,25 @@ MPV_EXPORT mpv_handle *mpv_create(void);
+  */
+ MPV_EXPORT int mpv_initialize(mpv_handle *ctx);
+ 
++// TurkoStream extension. Shared by clients of the same player, off by default.
++typedef struct mpv_audio_tap_info {
++    uint64_t generation;    // changes on reset (seek, file, track or gap)
++    int32_t sample_rate;    // 16000
++    int32_t total_samples;  // valid mono samples, at most 180 seconds
++    double start_pts;       // first sample in seconds
++    double end_pts;         // exclusive
++    int32_t audio_id;       // -1 if no selected track
++    int32_t enabled;
++} mpv_audio_tap_info;
++
++MPV_EXPORT int mpv_audio_tap_set_enabled(mpv_handle *ctx, int enabled);
++MPV_EXPORT int mpv_audio_tap_info_get(mpv_handle *ctx, mpv_audio_tap_info *out);
++// Non-consuming snapshot. Negative from_pts selects the oldest sample.
++// Returns the sample count or a negative mpv error. All outputs are required.
++MPV_EXPORT int mpv_audio_tap_read(mpv_handle *ctx, double from_pts,
++                                 int16_t *out_pcm, int32_t max_samples,
++                                 double *actual_start_pts, uint64_t *out_generation);
++
+ /**
+  * Disconnect and destroy the mpv_handle. ctx will be deallocated with this
+  * API call.
+diff --git a/meson.build b/meson.build
+index 656d156..e94b0d2 100644
+--- a/meson.build
++++ b/meson.build
+@@ -168,6 +168,7 @@ sources = files(
+ 
+     ## Player
+     'player/audio.c',
++    'player/audio_tap.c',
+     'player/client.c',
+     'player/command.c',
+     'player/configfiles.c',
+diff --git a/player/audio.c b/player/audio.c
+index f403e55..0f673db 100644
+--- a/player/audio.c
++++ b/player/audio.c
+@@ -39,6 +39,7 @@
+ 
+ #include "core.h"
+ #include "command.h"
++#include "audio_tap.h"
+ 
+ enum {
+     AD_OK = 0,
+@@ -232,6 +233,7 @@ void reset_audio_state(struct MPContext *mpctx)
+     if (mpctx->ao_chain) {
+         ao_chain_reset_state(mpctx->ao_chain);
+         struct track *t = mpctx->ao_chain->track;
++        mp_audio_tap_reset(mpctx->audio_tap, t ? t->user_tid : -1);
+         if (t && t->dec)
+             mp_decoder_wrapper_set_play_dir(t->dec, mpctx->play_dir);
+     }
+@@ -289,6 +291,7 @@ void uninit_audio_chain(struct MPContext *mpctx)
+ {
+     if (mpctx->ao_chain) {
+         ao_chain_uninit(mpctx->ao_chain);
++        mp_audio_tap_reset(mpctx->audio_tap, -1);
+         mpctx->ao_chain = NULL;
+ 
+         mpctx->audio_status = STATUS_EOF;
+@@ -625,6 +628,7 @@ void reinit_audio_chain_src(struct MPContext *mpctx, struct track *track)
+ 
+     if (track) {
+         ao_c->track = track;
++        ao_c->filter->audio_tap = mpctx->audio_tap;
+         track->ao_c = ao_c;
+         if (!ao_chain_init_decoder(mpctx, ao_c))
+             goto init_error;
+diff --git a/player/audio_tap.c b/player/audio_tap.c
+new file mode 100644
+index 0000000..84f0aaf
+--- /dev/null
++++ b/player/audio_tap.c
+@@ -0,0 +1,213 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++#include <math.h>
++#include <stdatomic.h>
++#include <stdlib.h>
++#include <string.h>
++
++#include "audio/aframe.h"
++#include "audio/format.h"
++#include "common/common.h"
++#include "mpv/client.h"
++#include "osdep/threads.h"
++#include "audio_tap.h"
++
++enum { RATE = 16000, CAPACITY = 180 * RATE, NO_RESET = -2 };
++
++struct mp_audio_tap {
++    atomic_bool enabled;
++    atomic_int pending_id;
++    bool dropped; // playback producer only
++    mp_mutex lock;
++    // Protected by lock. No core lock is taken by client calls.
++    mpv_audio_tap_info info;
++    int16_t *pcm;
++    int head;
++    int rate, phase;
++    double sum;
++};
++
++struct mp_audio_tap *mp_audio_tap_create(void)
++{
++    struct mp_audio_tap *t = talloc_zero(NULL, struct mp_audio_tap);
++    mp_mutex_init(&t->lock);
++    atomic_init(&t->enabled, false);
++    atomic_init(&t->pending_id, NO_RESET);
++    t->info.sample_rate = RATE;
++    t->info.audio_id = -1;
++    return t;
++}
++
++void mp_audio_tap_destroy(struct mp_audio_tap *t)
++{
++    mp_mutex_destroy(&t->lock);
++    free(t->pcm);
++    talloc_free(t);
++}
++
++static void clear_ring(struct mp_audio_tap *t)
++{
++    t->info.generation++;
++    t->info.total_samples = t->head = t->phase = t->rate = 0;
++    t->info.start_pts = t->info.end_pts = t->sum = 0;
++}
++
++// One playback producer. Publish even while a client is copying samples.
++// Every subsequent snapshot or write consumes the reset under the ring lock.
++void mp_audio_tap_reset(struct mp_audio_tap *t, int audio_id)
++{
++    atomic_store(&t->pending_id, audio_id);
++}
++
++static void apply_reset(struct mp_audio_tap *t)
++{
++    int id = atomic_exchange(&t->pending_id, NO_RESET);
++    if (id != NO_RESET) {
++        t->info.audio_id = id;
++        clear_ring(t);
++    }
++}
++
++int mpv_audio_tap_set_enabled(mpv_handle *ctx, int enabled)
++{
++    if (!ctx)
++        return MPV_ERROR_INVALID_PARAMETER;
++    struct mp_audio_tap *t = mp_client_audio_tap(ctx);
++    mp_mutex_lock(&t->lock);
++    apply_reset(t);
++    if (!!enabled != t->info.enabled) {
++        if (enabled) {
++            t->pcm = malloc(CAPACITY * sizeof(*t->pcm));
++            if (!t->pcm) {
++                mp_mutex_unlock(&t->lock);
++                return MPV_ERROR_NOMEM;
++            }
++        } else {
++            free(t->pcm);
++            t->pcm = NULL;
++        }
++        clear_ring(t);
++        t->info.enabled = !!enabled;
++        atomic_store(&t->enabled, !!enabled);
++    }
++    mp_mutex_unlock(&t->lock);
++    return 0;
++}
++
++int mpv_audio_tap_info_get(mpv_handle *ctx, mpv_audio_tap_info *out)
++{
++    if (!ctx || !out)
++        return MPV_ERROR_INVALID_PARAMETER;
++    struct mp_audio_tap *t = mp_client_audio_tap(ctx);
++    mp_mutex_lock(&t->lock);
++    apply_reset(t);
++    *out = t->info;
++    mp_mutex_unlock(&t->lock);
++    return 0;
++}
++
++int mpv_audio_tap_read(mpv_handle *ctx, double from_pts, int16_t *out_pcm,
++                       int32_t max_samples, double *actual_start_pts,
++                       uint64_t *out_generation)
++{
++    if (!ctx || !isfinite(from_pts) || !out_pcm || max_samples < 0 ||
++        !actual_start_pts || !out_generation)
++        return MPV_ERROR_INVALID_PARAMETER;
++    struct mp_audio_tap *t = mp_client_audio_tap(ctx);
++    mp_mutex_lock(&t->lock);
++    apply_reset(t);
++    mpv_audio_tap_info *i = &t->info;
++    int skip = 0;
++    if (from_pts >= 0 && from_pts > i->start_pts) {
++        // Round up, allowing a returned sample timestamp to round-trip.
++        skip = MPMIN(i->total_samples,
++                     ceil((from_pts - i->start_pts) * RATE - 1e-6));
++    }
++    int count = MPMIN(max_samples, i->total_samples - skip);
++    *actual_start_pts = i->start_pts + (double)skip / RATE;
++    *out_generation = i->generation;
++    if (count) {
++        int pos = (t->head + CAPACITY - i->total_samples + skip) % CAPACITY;
++        int first = MPMIN(count, CAPACITY - pos);
++        memcpy(out_pcm, t->pcm + pos, first * sizeof(*out_pcm));
++        memcpy(out_pcm + first, t->pcm, (count - first) * sizeof(*out_pcm));
++    }
++    mp_mutex_unlock(&t->lock);
++    return count;
++}
++
++static double mono(uint8_t **planes, int fmt, bool planar, int channels, int n)
++{
++    double sum = 0;
++    for (int c = 0; c < channels; c++) {
++        const void *p = planes[planar ? c : 0];
++        size_t k = planar ? n : (size_t)n * channels + c;
++        switch (fmt) {
++        case AF_FORMAT_S16:   sum += ((const int16_t *)p)[k]; break;
++        case AF_FORMAT_S32:   sum += ((const int32_t *)p)[k] / 65536.0; break;
++        case AF_FORMAT_FLOAT: sum += ((const float *)p)[k] * 32768.0; break;
++        }
++    }
++    return sum / channels;
++}
++
++void mp_audio_tap_push(struct mp_audio_tap *t, struct mp_aframe *frame)
++{
++    if (!atomic_load_explicit(&t->enabled, memory_order_relaxed))
++        return;
++    if (mp_mutex_trylock(&t->lock)) {
++        t->dropped = true;
++        return;
++    }
++    apply_reset(t);
++    mpv_audio_tap_info *i = &t->info;
++    if (!i->enabled)
++        goto done;
++
++    double pts = mp_aframe_get_pts(frame);
++    int rate = mp_aframe_get_rate(frame);
++    int channels = mp_aframe_get_channels(frame);
++    int size = mp_aframe_get_size(frame);
++    int format = mp_aframe_get_format(frame);
++    int fmt = af_fmt_from_planar(format);
++    bool planar = af_fmt_is_planar(format);
++    uint8_t **planes = mp_aframe_get_data_ro(frame);
++    if (!planes || pts == MP_NOPTS_VALUE || !isfinite(pts) || rate <= 0 ||
++        channels < 1 || channels > 8 || size <= 0 ||
++        (fmt != AF_FORMAT_FLOAT && fmt != AF_FORMAT_S16 && fmt != AF_FORMAT_S32))
++        goto done;
++
++    if (t->rate && (t->dropped || rate != t->rate || fabs(pts - i->end_pts) > 0.5))
++        clear_ring(t);
++    t->dropped = false;
++    if (!t->rate) {
++        t->rate = rate;
++        i->end_pts = pts;
++    }
++
++    // Rational box filter. Keep fractional input across frames (e.g. 44.1 kHz).
++    int written = 0;
++    for (int n = 0; n < size; n++) {
++        double sample = mono(planes, fmt, planar, channels, n);
++        int left = RATE;
++        while (left) {
++            int take = MPMIN(left, rate - t->phase);
++            t->sum += sample * take;
++            left -= take;
++            t->phase += take;
++            if (t->phase == rate) {
++                double v = t->sum / rate;
++                t->pcm[t->head] = isfinite(v) ? lrint(MPCLAMP(v, -32768, 32767)) : 0;
++                if (++t->head == CAPACITY)
++                    t->head = 0;
++                written++;
++                t->phase = 0;
++                t->sum = 0;
++            }
++        }
++    }
++    i->total_samples = MPMIN(CAPACITY, i->total_samples + written);
++    i->end_pts += (double)written / RATE;
++    i->start_pts = i->end_pts - (double)i->total_samples / RATE;
++done:
++    mp_mutex_unlock(&t->lock);
++}
+diff --git a/player/audio_tap.h b/player/audio_tap.h
+new file mode 100644
+index 0000000..4ce42b2
+--- /dev/null
++++ b/player/audio_tap.h
+@@ -0,0 +1,12 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++#pragma once
++
++struct mp_aframe;
++struct mpv_handle;
++struct mp_audio_tap;
++
++struct mp_audio_tap *mp_audio_tap_create(void);
++void mp_audio_tap_destroy(struct mp_audio_tap *tap);
++struct mp_audio_tap *mp_client_audio_tap(struct mpv_handle *ctx);
++void mp_audio_tap_reset(struct mp_audio_tap *tap, int audio_id);
++void mp_audio_tap_push(struct mp_audio_tap *tap, struct mp_aframe *frame);
+diff --git a/player/client.c b/player/client.c
+index 0632333..88a0697 100644
+--- a/player/client.c
++++ b/player/client.c
+@@ -46,6 +46,7 @@
+ #include "command.h"
+ #include "core.h"
+ #include "client.h"
++#include "audio_tap.h"
+ 
+ /*
+  * Locking hierarchy:
+@@ -178,6 +179,7 @@ static void prop_unref(struct observe_property *prop)
+ 
+ void mp_clients_init(struct MPContext *mpctx)
+ {
++    mpctx->audio_tap = mp_audio_tap_create();
+     mpctx->clients = talloc_ptrtype(NULL, mpctx->clients);
+     *mpctx->clients = (struct mp_client_api) {
+         .mpctx = mpctx,
+@@ -200,10 +202,16 @@ void mp_clients_destroy(struct MPContext *mpctx)
+     }
+ 
+     mp_mutex_destroy(&mpctx->clients->lock);
++    mp_audio_tap_destroy(mpctx->audio_tap);
+     talloc_free(mpctx->clients);
+     mpctx->clients = NULL;
+ }
+ 
++struct mp_audio_tap *mp_client_audio_tap(mpv_handle *ctx)
++{
++    return ctx->mpctx->audio_tap;
++}
++
+ // Test for "fuzzy" initialization of all clients. That is, all clients have
+ // at least called mpv_wait_event() at least once since creation (or exited).
+ bool mp_clients_all_initialized(struct MPContext *mpctx)
+diff --git a/player/core.h b/player/core.h
+index 2e80019..e7eb966 100644
+--- a/player/core.h
++++ b/player/core.h
+@@ -255,6 +255,7 @@ typedef struct MPContext {
+     struct m_config *mconfig;
+     struct input_ctx *input;
+     struct mp_client_api *clients;
++    struct mp_audio_tap *audio_tap;
+     struct mp_dispatch_queue *dispatch;
+     struct mp_cancel *playback_abort;
+     // Number of asynchronous tasks that still need to finish until MPContext

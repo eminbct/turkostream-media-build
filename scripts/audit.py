@@ -65,11 +65,16 @@ else:
     require(not re.search(rb"--enable-(?:nonfree|cuda|cuvid|nvdec|nvenc|ffnvcodec|libfdk-aac)", config + data),
             "FFmpeg configuration")
     patched = sys.argv[2] == "true"
-    for symbol in ("mpv_rife_drop", "mpv_rife_rest"):
+    for symbol in ("mpv_rife_drop", "mpv_rife_rest", "mpv_audio_tap_set_enabled",
+                   "mpv_audio_tap_info_get", "mpv_audio_tap_read"):
         require((symbol in exports) == patched, f"{symbol} exported={patched}")
     for key in api + ["frame-p95-ms", "left-out"]:
         require((key.encode() in data) == patched, f"vf_rife {key} present={patched}")
     interop = sys.argv[3] == "true"
+    if interop:
+        vf = Path("shinchiro_mpv_winbuild_cmake/src_packages/mpv/video/filter/vf_rife.c")
+        require(re.search(r"if \(p->frames.share_memory\)\s+p->max_out = 5;", vf.read_text()),
+                "vf_rife shared textures max_out=5")
     for key in interop_api + ["hw-shared", "share-memory"]:
         require((key.encode() + b"\0" in data) == interop, f"D3D11 {key} present={interop}")
     if patched:

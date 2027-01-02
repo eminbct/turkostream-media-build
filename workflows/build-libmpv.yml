@@ -46,6 +46,11 @@ jobs:
         with:
           path: shinchiro_mpv_winbuild_cmake/clang_root
           key: sdk-v1-${{ hashFiles('sources.lock.json', 'scripts/recipe.py', 'scripts/build.sh') }}
+          # Only the final mpv patch list changed. Reuse the exact 05bcfb6 SDK
+          # for this recipe alone, never after a compiler or dependency change.
+          restore-keys: >-
+            ${{ hashFiles('sources.lock.json', 'scripts/recipe.py', 'scripts/build.sh') == '5d1a9760ebb1c5d4558aff1a978ca4194d74232da68e095d82ef52d3c045b9f3'
+                && 'sdk-v1-eeb8ab22ec8ff30dc40b3f91a8af5c50528b757c064c243fdf45701e1e73149f' || '' }}
       - uses: actions/cache/restore@v6
         if: steps.sdk.outputs.cache-matched-key == ''
         with:
@@ -100,3 +105,5 @@ jobs:
           path: dist
       - name: Parse the native filter contract without playback
         run: python scripts/test-options.py dist/libmpv-2.dll
+      - name: Read synthetic PCM before filters
+        run: python scripts/test-audio-tap.py dist/libmpv-2.dll
