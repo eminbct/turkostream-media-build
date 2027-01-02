@@ -46,11 +46,11 @@ jobs:
         with:
           path: shinchiro_mpv_winbuild_cmake/clang_root
           key: sdk-v1-${{ hashFiles('sources.lock.json', 'scripts/recipe.py', 'scripts/build.sh') }}
-          # Only the final mpv patch list changed. Reuse the exact 05bcfb6 SDK
+          # Only the RIFE header and patch sources changed. Reuse the 807e2ed SDK
           # for this recipe alone, never after a compiler or dependency change.
           restore-keys: >-
-            ${{ hashFiles('sources.lock.json', 'scripts/recipe.py', 'scripts/build.sh') == '5d1a9760ebb1c5d4558aff1a978ca4194d74232da68e095d82ef52d3c045b9f3'
-                && 'sdk-v1-eeb8ab22ec8ff30dc40b3f91a8af5c50528b757c064c243fdf45701e1e73149f' || '' }}
+            ${{ hashFiles('sources.lock.json', 'scripts/recipe.py', 'scripts/build.sh') == '69bf7be0209dd6688027fccd082c5e7d37ab6fa35112ce27f342eca658d24595'
+                && 'sdk-v1-5d1a9760ebb1c5d4558aff1a978ca4194d74232da68e095d82ef52d3c045b9f3' || '' }}
       - uses: actions/cache/restore@v6
         if: steps.sdk.outputs.cache-matched-key == ''
         with:
